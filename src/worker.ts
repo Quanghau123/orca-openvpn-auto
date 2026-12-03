@@ -23,7 +23,7 @@ import { generateTotp } from './totp'
 
 const STORAGE_PROFILES_KEY = 'vpn.profiles.v1'
 const STORAGE_ACTIVE_ID_KEY = 'vpn.activeProfileId.v1'
-const MAX_LOGS = 20
+const MAX_LOGS = 40
 
 interface StoredProfile {
   id: string
@@ -177,6 +177,8 @@ export function createWorker(deps: WorkerDeps = {}) {
     let logs: VpnLogEntry[] = []
     let hadAuthFailure = false
 
+    let activeSessionToken = 0
+
     const clearReconnectTimer = () => {
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer)
@@ -247,8 +249,9 @@ export function createWorker(deps: WorkerDeps = {}) {
       oneTimeOtp?: string
     ): Promise<void> => {
       clearReconnectTimer()
+      activeSessionToken += 1
       if (activeSession) {
-        activeSession.disconnect()
+        await activeSession.disconnect()
         activeSession = null
       }
 
@@ -299,6 +302,7 @@ export function createWorker(deps: WorkerDeps = {}) {
       vpnIp = null
       lastError = null
       state = isAutoRetry ? 'reconnecting' : 'connecting'
+      const sessionToken = ++activeSessionToken
       pushLog(
         'info',
         isAutoRetry
@@ -308,7 +312,7 @@ export function createWorker(deps: WorkerDeps = {}) {
       await syncUi()
 
       try {
-        activeSession = await startSession(binaryInfo.path, profile.ovpnPath, {
+        const createdSession = await startSession(binaryInfo.path, profile.ovpnPath, {
           getCredentials: async () => {
             let otp = ''
             if (profile.authMode === 'prompt_otp') {
@@ -326,6 +330,7 @@ export function createWorker(deps: WorkerDeps = {}) {
             }
           },
           onConnected: (assignedIp) => {
+            if (sessionToken !== activeSessionToken) return
             const wasRetry = retryCount > 0 || state === 'reconnecting'
             state = 'connected'
             vpnIp = assignedIp
@@ -343,15 +348,18 @@ export function createWorker(deps: WorkerDeps = {}) {
             void syncUi()
           },
           onAuthFailed: () => {
+            if (sessionToken !== activeSessionToken) return
             hadAuthFailure = true
             pushLog('warn', 'Xác thực bị từ chối (AUTH_FAILED), chuẩn bị tính mã TOTP mới...')
             void syncUi()
           },
           onLog: (level, message) => {
+            if (sessionToken !== activeSessionToken) return
             pushLog(level, message)
             void syncUi()
           },
           onClosed: (reason, intentional) => {
+            if (sessionToken !== activeSessionToken) return
             activeSession = null
             connectedAt = null
             vpnIp = null
@@ -368,7 +376,7 @@ export function createWorker(deps: WorkerDeps = {}) {
               profile.autoReconnect &&
               profile.authMode !== 'prompt_otp' &&
               retryCount < profile.maxRetries &&
-              !/Administrator privileges|Access is denied/i.test(reason)
+              !/Administrator privileges|Access is denied|Interactive Service từ chối/i.test(reason)
 
             if (shouldRetry) {
               retryCount += 1
@@ -395,7 +403,13 @@ export function createWorker(deps: WorkerDeps = {}) {
             void syncUi()
           }
         })
+        if (sessionToken !== activeSessionToken) {
+          createdSession.disconnect()
+          return
+        }
+        activeSession = createdSession
       } catch (err) {
+        if (sessionToken !== activeSessionToken) return
         activeSession = null
         state = 'error'
         lastError = err instanceof Error ? err.message : String(err)
@@ -405,10 +419,11 @@ export function createWorker(deps: WorkerDeps = {}) {
     }
 
     const disconnectActive = async (): Promise<VpnSnapshot> => {
+      activeSessionToken += 1
       clearReconnectTimer()
       retryCount = 0
       if (activeSession) {
-        activeSession.disconnect()
+        await activeSession.disconnect()
         activeSession = null
       }
       state = 'disconnected'
