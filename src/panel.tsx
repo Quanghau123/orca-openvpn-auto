@@ -10,7 +10,6 @@ import {
   Collapsible,
   EmptyState,
   Field,
-  Grid,
   Heading,
   IconButton,
   Input,
@@ -55,14 +54,11 @@ const totpSecretAtom = atom('')
 const usePasswordAtom = atom('formUsePassword', true)
 const useOtpAtom = atom('formUseOtp', true)
 const autoTotpAtom = atom('formAutoTotp', true)
-const otpFirstAtom = atom('formOtpFirst', false)
 
 const totpAlgorithmAtom = atom<TotpAlgorithm>('formTotpAlg', 'sha1')
 const totpDigitsAtom = atom('formTotpDigits', '6')
 const totpPeriodAtom = atom('formTotpPeriod', '30')
 const autoReconnectAtom = atom('formAutoReconnect', true)
-const maxRetriesAtom = atom('formMaxRetries', '3')
-const retryDelayAtom = atom('formRetryDelay', '10')
 const cooldownDelayAtom = atom('formCooldownDelay', '120')
 
 const formErrorAtom = atom<string | null>(null)
@@ -78,7 +74,7 @@ function readFormAuthFlags(): AuthFlags {
     usePassword: read(usePasswordAtom),
     useOtp: read(useOtpAtom),
     autoTotp: read(autoTotpAtom),
-    otpFirst: read(otpFirstAtom)
+    otpFirst: false
   }
 }
 
@@ -116,13 +112,10 @@ function openCreateForm(): void {
   set(usePasswordAtom, true)
   set(useOtpAtom, true)
   set(autoTotpAtom, true)
-  set(otpFirstAtom, false)
   set(totpAlgorithmAtom, 'sha1')
   set(totpDigitsAtom, '6')
   set(totpPeriodAtom, '30')
   set(autoReconnectAtom, true)
-  set(maxRetriesAtom, '3')
-  set(retryDelayAtom, '10')
   set(cooldownDelayAtom, '120')
   set(formErrorAtom, null)
   set(formOtpTestAtom, null)
@@ -140,13 +133,10 @@ function openEditForm(profile: VpnProfileSummary): void {
   set(usePasswordAtom, profile.usePassword ?? fallbackFlags.usePassword)
   set(useOtpAtom, profile.useOtp ?? fallbackFlags.useOtp)
   set(autoTotpAtom, profile.autoTotp ?? fallbackFlags.autoTotp)
-  set(otpFirstAtom, profile.otpFirst ?? fallbackFlags.otpFirst)
   set(totpAlgorithmAtom, profile.totpAlgorithm)
   set(totpDigitsAtom, String(profile.totpDigits))
   set(totpPeriodAtom, String(profile.totpPeriod))
   set(autoReconnectAtom, profile.autoReconnect)
-  set(maxRetriesAtom, String(profile.maxRetries))
-  set(retryDelayAtom, String(profile.retryDelaySec))
   set(cooldownDelayAtom, String(profile.cooldownDelaySec ?? 120))
   set(formErrorAtom, null)
   set(formOtpTestAtom, null)
@@ -251,8 +241,8 @@ async function saveProfile(): Promise<void> {
       totpDigits: Number(read(totpDigitsAtom)) || 6,
       totpPeriod: Number(read(totpPeriodAtom)) || 30,
       autoReconnect: read(autoReconnectAtom),
-      maxRetries: Number(read(maxRetriesAtom)) || 3,
-      retryDelaySec: Number(read(retryDelayAtom)) || 10,
+      maxRetries: 3,
+      retryDelaySec: 10,
       cooldownDelaySec: Number.isFinite(rawCooldown) ? rawCooldown : 120
     }
     const next = await plugin.request('vpn.saveProfile', payload)
@@ -625,15 +615,6 @@ export default function Panel() {
                         onChange={(checked) => set(autoTotpAtom, checked)}
                       />
 
-                      {flags.usePassword ? (
-                        <Checkbox
-                          label="Đặt mã OTP trước Password"
-                          description="Mặc định gửi Password + OTP; tích vào nếu hệ thống yêu cầu OTP + Password."
-                          checked={flags.otpFirst}
-                          onChange={(checked) => set(otpFirstAtom, checked)}
-                        />
-                      ) : null}
-
                       {flags.autoTotp ? (
                         <Stack gap="sm">
                           <Separator />
@@ -737,7 +718,7 @@ export default function Panel() {
                                   onChange={(v) => set(totpAlgorithmAtom, v as TotpAlgorithm)}
                                 />
                               </Field>
-                              <Grid columns={2} gap="sm">
+                              <Stack gap="xs">
                                 <Field label="Số chữ số (6–8)">
                                   <Input
                                     label="Số chữ số"
@@ -754,7 +735,7 @@ export default function Panel() {
                                     onChange={(v) => set(totpPeriodAtom, v)}
                                   />
                                 </Field>
-                              </Grid>
+                              </Stack>
                             </Stack>
                           </Collapsible>
                         </Stack>
@@ -784,39 +765,30 @@ export default function Panel() {
                   onChange={(checked) => set(autoReconnectAtom, checked)}
                 />
                 {read(autoReconnectAtom) ? (
-                  <Stack gap="xs">
-                    <Grid minItemWidth="xs" gap="sm">
-                      <Field label="Thử lại mỗi đợt (lần)">
-                        <Input
-                          label="Thử lại tối đa"
-                          labelHidden
-                          value={read(maxRetriesAtom)}
-                          onChange={(v) => set(maxRetriesAtom, v)}
-                        />
-                      </Field>
-                      <Field label="Chờ mỗi lần (giây)">
-                        <Input
-                          label="Chờ mỗi lần"
-                          labelHidden
-                          value={read(retryDelayAtom)}
-                          onChange={(v) => set(retryDelayAtom, v)}
-                        />
-                      </Field>
-                      <Field label="Nghỉ giữa các đợt (giây)">
-                        <Input
-                          label="Nghỉ giữa các đợt"
-                          labelHidden
-                          value={read(cooldownDelayAtom)}
-                          onChange={(v) => set(cooldownDelayAtom, v)}
-                        />
-                      </Field>
-                    </Grid>
-                    <Text size="xs" muted>
-                      Thử tối đa {read(maxRetriesAtom) || '3'} lần (cách nhau{' '}
-                      {read(retryDelayAtom) || '10'}s), sau đó nghỉ{' '}
-                      {read(cooldownDelayAtom) || '120'}s rồi mới thử lại đợt mới để tránh bị server
-                      khóa. Nhập 0 ở ô nghỉ để dừng hẳn sau 1 đợt.
-                    </Text>
+                  <Stack gap="sm">
+                    <Field
+                      label="Thử lại mỗi đợt (lần)"
+                      description="Cố định mặc định 3 lần để tránh spam server."
+                    >
+                      <Input label="Thử lại tối đa" labelHidden value="3" disabled />
+                    </Field>
+                    <Field
+                      label="Chờ mỗi lần (giây)"
+                      description="Khoảng nghỉ cố định giữa mỗi lần thử trong 1 đợt."
+                    >
+                      <Input label="Chờ mỗi lần" labelHidden value="10" disabled />
+                    </Field>
+                    <Field
+                      label="Nghỉ giữa các đợt (giây)"
+                      description="Mặc định 120s sau 3 lần thất bại; nhập 0 nếu muốn dừng hẳn sau 1 đợt."
+                    >
+                      <Input
+                        label="Nghỉ giữa các đợt"
+                        labelHidden
+                        value={read(cooldownDelayAtom)}
+                        onChange={(v) => set(cooldownDelayAtom, v)}
+                      />
+                    </Field>
                   </Stack>
                 ) : null}
               </Stack>
