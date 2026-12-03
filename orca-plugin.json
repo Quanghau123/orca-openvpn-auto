@@ -1,0 +1,61 @@
+{
+  "manifestVersion": 2,
+  "id": "openvpn-auto",
+  "name": "VPN Auto",
+  "version": "0.1.0",
+  "description": "Kết nối OpenVPN gọn nhẹ với trình đọc QR & TOTP tự động (pass + OTP) và tự đăng nhập lại khi hết hạn.",
+  "author": {
+    "name": "Quanghau123",
+    "url": "https://github.com/Quanghau123"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/Quanghau123/orca-openvpn-auto",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "openvpn-auto",
+        "title": "VPN Auto",
+        "icon": "globe",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "toggle-active",
+        "title": "VPN Auto: Kết nối / Ngắt kết nối profile đang chọn"
+      },
+      {
+        "id": "disconnect-all",
+        "title": "VPN Auto: Ngắt kết nối VPN"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "vpn-status",
+        "text": "VPN: Chưa kết nối",
+        "icon": "globe",
+        "tone": "neutral",
+        "tooltip": "VPN Auto — Bấm để bật/tắt kết nối VPN",
+        "command": "toggle-active"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

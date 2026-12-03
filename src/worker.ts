@@ -1,0 +1,622 @@
+import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  detectOpenVpnBinary,
+  getOpenVpnInstallHints,
+  startOpenVpnSession,
+  type OpenVpnBinaryInfo,
+  type OpenVpnSession,
+  type OpenVpnStarter
+} from './openvpn'
+import type {
+  AuthCombineMode,
+  OtpPreview,
+  QrImportResult,
+  SaveProfileInput,
+  TotpAlgorithm,
+  VpnLogEntry,
+  VpnProfileSummary,
+  VpnSnapshot,
+  VpnStatusState
+} from './protocol'
+import { readAndDecodeQr } from './qr'
+import { generateTotp } from './totp'
+
+const STORAGE_PROFILES_KEY = 'vpn.profiles.v1'
+const STORAGE_ACTIVE_ID_KEY = 'vpn.activeProfileId.v1'
+const MAX_LOGS = 20
+
+interface StoredProfile {
+  id: string
+  name: string
+  ovpnPath: string
+  username: string
+  authMode: AuthCombineMode
+  totpAlgorithm: TotpAlgorithm
+  totpDigits: number
+  totpPeriod: number
+  autoReconnect: boolean
+  maxRetries: number
+  retryDelaySec: number
+}
+
+export interface WorkerDeps {
+  detectBinary?: () => OpenVpnBinaryInfo
+  startSession?: OpenVpnStarter
+  now?: () => number
+  platform?: NodeJS.Platform
+}
+
+function secretKey(profileId: string, field: 'password' | 'totpSecret'): string {
+  return `profile:${profileId}:${field}`
+}
+
+function createId(): string {
+  return `vpn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
+}
+
+function clampInt(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback
+  return Math.max(min, Math.min(max, Math.round(value)))
+}
+
+function normalizeProfile(raw: unknown): StoredProfile | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const r = raw as Partial<StoredProfile>
+  if (typeof r.id !== 'string' || typeof r.name !== 'string' || typeof r.ovpnPath !== 'string') {
+    return null
+  }
+  const authMode: AuthCombineMode =
+    r.authMode === 'otp_then_pass' ||
+    r.authMode === 'password_only' ||
+    r.authMode === 'prompt_otp'
+      ? r.authMode
+      : 'pass_then_otp'
+  const totpAlgorithm: TotpAlgorithm =
+    r.totpAlgorithm === 'sha256' || r.totpAlgorithm === 'sha512' ? r.totpAlgorithm : 'sha1'
+  return {
+    id: r.id,
+    name: r.name,
+    ovpnPath: r.ovpnPath,
+    username: typeof r.username === 'string' ? r.username : '',
+    authMode,
+    totpAlgorithm,
+    totpDigits: clampInt(Number(r.totpDigits ?? 6), 6, 8, 6),
+    totpPeriod: clampInt(Number(r.totpPeriod ?? 30), 10, 120, 30),
+    autoReconnect: r.autoReconnect !== false,
+    maxRetries: clampInt(Number(r.maxRetries ?? 5), 1, 20, 5),
+    retryDelaySec: clampInt(Number(r.retryDelaySec ?? 5), 2, 120, 5)
+  }
+}
+
+async function readStoredProfiles(orca: OrcaWorkerApi): Promise<StoredProfile[]> {
+  const raw = await orca.storage.get(STORAGE_PROFILES_KEY)
+  if (!Array.isArray(raw)) return []
+  return raw.map(normalizeProfile).filter((p): p is StoredProfile => p !== null)
+}
+
+function combinePasswordAndOtp(
+  staticPassword: string,
+  otp: string,
+  authMode: AuthCombineMode
+): string {
+  if (authMode === 'password_only' || !otp) return staticPassword
+  return authMode === 'otp_then_pass' ? `${otp}${staticPassword}` : `${staticPassword}${otp}`
+}
+
+async function readActiveId(orca: OrcaWorkerApi): Promise<string | null> {
+  const raw = await orca.storage.get(STORAGE_ACTIVE_ID_KEY)
+  return typeof raw === 'string' && raw.length > 0 ? raw : null
+}
+
+function statusBarProps(state: VpnStatusState, profileName: string | null) {
+  const suffix = profileName ? ` (${profileName})` : ''
+  switch (state) {
+    case 'connected':
+      return {
+        text: `VPN: Đã kết nối${suffix}`,
+        tone: 'success' as const,
+        tooltip: `VPN Auto đang kết nối${suffix}. Bấm để ngắt kết nối.`
+      }
+    case 'connecting':
+      return {
+        text: `VPN: Đang kết nối${suffix}...`,
+        tone: 'accent' as const,
+        tooltip: 'VPN Auto đang xác thực và khởi tạo tunnel.'
+      }
+    case 'reconnecting':
+      return {
+        text: `VPN: Đang tự kết nối lại...`,
+        tone: 'warning' as const,
+        tooltip: 'VPN Auto đang tự tính TOTP và đăng nhập lại.'
+      }
+    case 'error':
+      return {
+        text: `VPN: Lỗi kết nối`,
+        tone: 'danger' as const,
+        tooltip: 'VPN Auto gặp lỗi. Mở panel VPN Auto để xem chi tiết.'
+      }
+    default:
+      return {
+        text: 'VPN: Chưa kết nối',
+        tone: 'neutral' as const,
+        tooltip: 'VPN Auto đang tắt. Bấm để kết nối profile mặc định.'
+      }
+  }
+}
+
+export function createWorker(deps: WorkerDeps = {}) {
+  const detectBinary = deps.detectBinary ?? detectOpenVpnBinary
+  const startSession = deps.startSession ?? startOpenVpnSession
+  const now = deps.now ?? (() => Date.now())
+  const installHints = getOpenVpnInstallHints(deps.platform)
+
+  let activeSession: OpenVpnSession | null = null
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+
+  const cleanup = () => {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+    if (activeSession) {
+      activeSession.disconnect()
+      activeSession = null
+    }
+  }
+
+  return Object.assign(
+    function activate(orca: OrcaWorkerApi): void {
+    let state: VpnStatusState = 'disconnected'
+    let activeProfileId: string | null = null
+    let vpnIp: string | null = null
+    let connectedAt: number | null = null
+    let lastReconnectAt: number | null = null
+    let retryCount = 0
+    let lastError: string | null = null
+    let binaryInfo = detectBinary()
+    let logs: VpnLogEntry[] = []
+    let hadAuthFailure = false
+
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+    }
+
+    const pushLog = (level: VpnLogEntry['level'], message: string) => {
+      logs = [{ at: now(), level, message }, ...logs].slice(0, MAX_LOGS)
+    }
+
+    const buildSnapshot = async (): Promise<VpnSnapshot> => {
+      const stored = await readStoredProfiles(orca)
+      if (!activeProfileId) {
+        activeProfileId = await readActiveId(orca)
+      }
+      const profiles: VpnProfileSummary[] = await Promise.all(
+        stored.map(async (p) => {
+          const [pw, totp] = await Promise.all([
+            orca.secrets.get(secretKey(p.id, 'password')),
+            orca.secrets.get(secretKey(p.id, 'totpSecret'))
+          ])
+          return {
+            ...p,
+            hasPassword: Boolean(pw),
+            hasTotpSecret: Boolean(totp)
+          }
+        })
+      )
+      const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? null
+      return {
+        state,
+        activeProfileId,
+        activeProfileName: activeProfile?.name ?? null,
+        vpnIp,
+        connectedAt,
+        lastReconnectAt,
+        retryCount,
+        lastError,
+        binaryPath: binaryInfo.path,
+        binaryKind: binaryInfo.kind,
+        installHints,
+        profiles,
+        logs
+      }
+    }
+
+    const syncUi = async (): Promise<VpnSnapshot> => {
+      const snapshot = await buildSnapshot()
+      orca.panels.post('vpn.snapshot', snapshot)
+      if (orca.host.has('statusBar.update')) {
+        const bar = statusBarProps(snapshot.state, snapshot.activeProfileName)
+        await orca.host
+          .call('statusBar.update', { id: 'vpn-status', icon: 'globe', ...bar })
+          .catch(() => undefined)
+      }
+      return snapshot
+    }
+
+    const notifyFailure = async (title: string, body: string) => {
+      if (!orca.host.has('notifications.show')) return
+      await orca.host.call('notifications.show', { title, body }).catch(() => undefined)
+    }
+
+    const connectProfile = async (
+      profileId: string,
+      isAutoRetry: boolean,
+      oneTimeOtp?: string
+    ): Promise<void> => {
+      clearReconnectTimer()
+      if (activeSession) {
+        activeSession.disconnect()
+        activeSession = null
+      }
+
+      binaryInfo = detectBinary()
+      if (!binaryInfo.path) {
+        state = 'error'
+        lastError = `Chưa tìm thấy openvpn CLI. Cài bằng: ${installHints.primary.command} rồi bấm Kiểm tra lại.`
+        pushLog('error', lastError)
+        await syncUi()
+        return
+      }
+
+      const profiles = await readStoredProfiles(orca)
+      const profile = profiles.find((p) => p.id === profileId)
+      if (!profile) {
+        state = 'error'
+        lastError = 'Không tìm thấy profile VPN đã chọn.'
+        pushLog('error', lastError)
+        await syncUi()
+        return
+      }
+
+      const [staticPassword, totpSecret] = await Promise.all([
+        orca.secrets.get(secretKey(profile.id, 'password')),
+        orca.secrets.get(secretKey(profile.id, 'totpSecret'))
+      ])
+
+      if (!profile.username || !staticPassword) {
+        state = 'error'
+        lastError = `Profile "${profile.name}" chưa có đủ username hoặc password.`
+        pushLog('error', lastError)
+        await syncUi()
+        return
+      }
+
+      const manualOtp = oneTimeOtp?.trim() ?? ''
+      if (profile.authMode === 'prompt_otp' && !manualOtp) {
+        state = 'error'
+        lastError = `Profile "${profile.name}" đang dùng chế độ OTP thủ công. Vui lòng nhập mã OTP 6 số rồi bấm Kết nối.`
+        pushLog('error', lastError)
+        await syncUi()
+        return
+      }
+
+      activeProfileId = profile.id
+      await orca.storage.set(STORAGE_ACTIVE_ID_KEY, profile.id)
+      hadAuthFailure = false
+      vpnIp = null
+      lastError = null
+      state = isAutoRetry ? 'reconnecting' : 'connecting'
+      pushLog(
+        'info',
+        isAutoRetry
+          ? `Đang tự đăng nhập lại "${profile.name}" (lần ${retryCount}/${profile.maxRetries})...`
+          : `Đang kết nối "${profile.name}"...`
+      )
+      await syncUi()
+
+      try {
+        activeSession = await startSession(binaryInfo.path, profile.ovpnPath, {
+          getCredentials: async () => {
+            let otp = ''
+            if (profile.authMode === 'prompt_otp') {
+              otp = manualOtp
+            } else if (profile.authMode !== 'password_only' && totpSecret) {
+              otp = generateTotp(totpSecret, now(), {
+                algorithm: profile.totpAlgorithm,
+                digits: profile.totpDigits,
+                period: profile.totpPeriod
+              }).code
+            }
+            return {
+              username: profile.username,
+              passwordWithOtp: combinePasswordAndOtp(staticPassword, otp, profile.authMode)
+            }
+          },
+          onConnected: (assignedIp) => {
+            const wasRetry = retryCount > 0 || state === 'reconnecting'
+            state = 'connected'
+            vpnIp = assignedIp
+            connectedAt = now()
+            if (wasRetry) {
+              lastReconnectAt = connectedAt
+            }
+            retryCount = 0
+            hadAuthFailure = false
+            lastError = null
+            pushLog(
+              'info',
+              `Đã kết nối "${profile.name}"${assignedIp ? ` (IP: ${assignedIp})` : ''}.`
+            )
+            void syncUi()
+          },
+          onAuthFailed: () => {
+            hadAuthFailure = true
+            pushLog('warn', 'Xác thực bị từ chối (AUTH_FAILED), chuẩn bị tính mã TOTP mới...')
+            void syncUi()
+          },
+          onLog: (level, message) => {
+            pushLog(level, message)
+            void syncUi()
+          },
+          onClosed: (reason, intentional) => {
+            activeSession = null
+            connectedAt = null
+            vpnIp = null
+
+            if (intentional) {
+              state = 'disconnected'
+              retryCount = 0
+              pushLog('info', reason)
+              void syncUi()
+              return
+            }
+
+            const shouldRetry =
+              profile.autoReconnect &&
+              profile.authMode !== 'prompt_otp' &&
+              retryCount < profile.maxRetries &&
+              !/Administrator privileges|Access is denied/i.test(reason)
+
+            if (shouldRetry) {
+              retryCount += 1
+              state = 'reconnecting'
+              lastError = reason
+              const delayMs = profile.retryDelaySec * 1000
+              pushLog(
+                'warn',
+                `${reason} Tự thử lại sau ${profile.retryDelaySec}s (${retryCount}/${profile.maxRetries}).`
+              )
+              void syncUi()
+              reconnectTimer = setTimeout(() => {
+                void connectProfile(profile.id, true)
+              }, delayMs)
+              return
+            }
+
+            state = 'error'
+            lastError = hadAuthFailure
+              ? `${reason} (Kiểm tra lại password tĩnh hoặc TOTP secret.)`
+              : reason
+            pushLog('error', lastError)
+            void notifyFailure('VPN Auto mất kết nối', lastError)
+            void syncUi()
+          }
+        })
+      } catch (err) {
+        activeSession = null
+        state = 'error'
+        lastError = err instanceof Error ? err.message : String(err)
+        pushLog('error', lastError)
+        await syncUi()
+      }
+    }
+
+    const disconnectActive = async (): Promise<VpnSnapshot> => {
+      clearReconnectTimer()
+      retryCount = 0
+      if (activeSession) {
+        activeSession.disconnect()
+        activeSession = null
+      }
+      state = 'disconnected'
+      vpnIp = null
+      connectedAt = null
+      lastError = null
+      pushLog('info', 'Đã ngắt kết nối VPN.')
+      return syncUi()
+    }
+
+    orca.panels.handle('vpn.getSnapshot', async () => syncUi())
+
+    orca.panels.handle('vpn.redetectBinary', async () => {
+      binaryInfo = detectBinary()
+      if (binaryInfo.path) {
+        pushLog('info', `Đã tìm thấy OpenVPN tại ${binaryInfo.path}`)
+      } else {
+        pushLog('warn', 'Vẫn chưa tìm thấy openvpn.exe trên máy.')
+      }
+      return syncUi()
+    })
+
+    orca.panels.handle('vpn.saveProfile', async (input: SaveProfileInput) => {
+      const name = input.name.trim()
+      const ovpnPath = input.ovpnPath.trim().replace(/^["']|["']$/g, '')
+      const username = input.username.trim()
+      if (!name || !ovpnPath || !username) {
+        throw Object.assign(new Error('Vui lòng nhập đủ Tên profile, File .ovpn và Username.'), {
+          code: 'invalid_params'
+        })
+      }
+
+      if (!input.id?.trim() && (!input.password || input.password.length === 0)) {
+        throw Object.assign(new Error('Vui lòng nhập Password tĩnh cho profile mới.'), {
+          code: 'invalid_params'
+        })
+      }
+
+      const id = input.id?.trim() || createId()
+      const stored = await readStoredProfiles(orca)
+      const authMode: AuthCombineMode =
+        input.authMode === 'otp_then_pass' ||
+        input.authMode === 'password_only' ||
+        input.authMode === 'prompt_otp'
+          ? input.authMode
+          : 'pass_then_otp'
+      const totpAlgorithm: TotpAlgorithm =
+        input.totpAlgorithm === 'sha256' || input.totpAlgorithm === 'sha512'
+          ? input.totpAlgorithm
+          : 'sha1'
+
+      const nextItem: StoredProfile = {
+        id,
+        name,
+        ovpnPath,
+        username,
+        authMode,
+        totpAlgorithm,
+        totpDigits: clampInt(input.totpDigits ?? 6, 6, 8, 6),
+        totpPeriod: clampInt(input.totpPeriod ?? 30, 10, 120, 30),
+        autoReconnect: Boolean(input.autoReconnect),
+        maxRetries: clampInt(input.maxRetries, 1, 20, 5),
+        retryDelaySec: clampInt(input.retryDelaySec, 2, 120, 5)
+      }
+
+      if (
+        authMode !== 'password_only' &&
+        authMode !== 'prompt_otp' &&
+        input.totpSecret &&
+        input.totpSecret.trim().length > 0
+      ) {
+        try {
+          generateTotp(input.totpSecret.trim(), now(), {
+            algorithm: nextItem.totpAlgorithm,
+            digits: nextItem.totpDigits,
+            period: nextItem.totpPeriod
+          })
+        } catch (err) {
+          const msg =
+            err instanceof Error && err.message.includes('Bạn đang nhập')
+              ? err.message
+              : 'TOTP Secret không hợp lệ (cần chuỗi Base32 hoặc URI otpauth://...).'
+          throw Object.assign(new Error(msg), { code: 'invalid_params' })
+        }
+      }
+
+      const existingIdx = stored.findIndex((p) => p.id === id)
+      const updated =
+        existingIdx >= 0
+          ? stored.map((p, idx) => (idx === existingIdx ? nextItem : p))
+          : [...stored, nextItem]
+
+      await orca.storage.set(STORAGE_PROFILES_KEY, updated)
+
+      if (input.password && input.password.length > 0) {
+        await orca.secrets.set(secretKey(id, 'password'), input.password)
+      }
+      if (input.totpSecret && input.totpSecret.trim().length > 0) {
+        await orca.secrets.set(secretKey(id, 'totpSecret'), input.totpSecret.trim())
+      }
+
+      if (!activeProfileId) {
+        activeProfileId = id
+        await orca.storage.set(STORAGE_ACTIVE_ID_KEY, id)
+      }
+
+      pushLog('info', `Đã lưu profile "${name}".`)
+      return syncUi()
+    })
+
+    orca.panels.handle('vpn.deleteProfile', async ({ id }) => {
+      if (activeProfileId === id && (state === 'connected' || state === 'connecting' || state === 'reconnecting')) {
+        await disconnectActive()
+      }
+      const stored = await readStoredProfiles(orca)
+      const remaining = stored.filter((p) => p.id !== id)
+      await orca.storage.set(STORAGE_PROFILES_KEY, remaining)
+      await orca.secrets.delete(secretKey(id, 'password'))
+      await orca.secrets.delete(secretKey(id, 'totpSecret'))
+
+      if (activeProfileId === id) {
+        activeProfileId = remaining[0]?.id ?? null
+        if (activeProfileId) {
+          await orca.storage.set(STORAGE_ACTIVE_ID_KEY, activeProfileId)
+        } else {
+          await orca.storage.delete(STORAGE_ACTIVE_ID_KEY)
+        }
+      }
+      pushLog('info', 'Đã xóa profile VPN.')
+      return syncUi()
+    })
+
+    orca.panels.handle('vpn.connect', async ({ id, oneTimeOtp }) => {
+      retryCount = 0
+      await connectProfile(id, false, oneTimeOtp)
+      return buildSnapshot()
+    })
+
+    orca.panels.handle('vpn.disconnect', async () => disconnectActive())
+
+    orca.panels.handle('vpn.previewOtp', async ({ id }): Promise<OtpPreview | null> => {
+      const profiles = await readStoredProfiles(orca)
+      const profile = profiles.find((p) => p.id === id)
+      const secret = await orca.secrets.get(secretKey(id, 'totpSecret'))
+      if (!secret) return null
+      return generateTotp(secret, now(), {
+        algorithm: profile?.totpAlgorithm ?? 'sha1',
+        digits: profile?.totpDigits ?? 6,
+        period: profile?.totpPeriod ?? 30
+      })
+    })
+
+    orca.panels.handle('vpn.testTotp', async (input): Promise<OtpPreview> => {
+      try {
+        return generateTotp(input.totpSecret, now(), {
+          algorithm: input.algorithm ?? 'sha1',
+          digits: input.digits ?? 6,
+          period: input.period ?? 30
+        })
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message.includes('Bạn đang nhập')
+            ? err.message
+            : 'Không sinh được OTP: hãy kiểm tra lại Secret Base32 hoặc URI otpauth://...'
+        throw Object.assign(new Error(msg), { code: 'invalid_params' })
+      }
+    })
+
+    orca.panels.handle('vpn.decodeQr', async (input): Promise<QrImportResult> => {
+      try {
+        const res = readAndDecodeQr(input, now())
+        pushLog('info', 'Đã giải mã thành công mã QR TOTP.')
+        return res
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        throw Object.assign(new Error(msg), { code: 'invalid_params' })
+      }
+    })
+
+    orca.commands.register('toggle-active', async () => {
+      if (state === 'connected' || state === 'connecting' || state === 'reconnecting') {
+        await disconnectActive()
+        return 'Đã ngắt kết nối VPN.'
+      }
+      const profiles = await readStoredProfiles(orca)
+      const targetId = activeProfileId ?? profiles[0]?.id ?? null
+      if (!targetId) {
+        return 'Chưa có profile VPN nào. Hãy mở panel VPN Auto để thêm profile.'
+      }
+      retryCount = 0
+      await connectProfile(targetId, false)
+      return `Đang kết nối VPN (${profiles.find((p) => p.id === targetId)?.name ?? targetId})...`
+    })
+
+    orca.commands.register('disconnect-all', async () => {
+      await disconnectActive()
+      return 'Đã ngắt kết nối VPN.'
+    })
+
+    void syncUi()
+  },
+    { cleanup }
+  )
+}
+
+const defaultWorker = createWorker()
+export default defaultWorker
+
+export function deactivate(): void {
+  defaultWorker.cleanup()
+}

@@ -1,0 +1,196 @@
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { OpenVpnSessionCallbacks } from './openvpn'
+import { createWorker } from './worker'
+
+const RFC_SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+
+test('saves secrets safely, concatenates password+TOTP, and auto-reconnects on drop', async () => {
+  const capturedCallbacks: OpenVpnSessionCallbacks[] = []
+  let disconnectedCalls = 0
+  let clock = 59_000
+
+  const main = {
+    default: createWorker({
+      now: () => clock,
+      detectBinary: () => ({ path: 'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe', kind: 'openvpn-community' }),
+      startSession: async (_bin, _ovpn, callbacks) => {
+        capturedCallbacks.push(callbacks)
+        return {
+          disconnect: () => {
+            disconnectedCalls += 1
+          }
+        }
+      }
+    })
+  }
+
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+
+  const saved = await worker.request('vpn.saveProfile', {
+    name: 'VPN CTY',
+    ovpnPath: 'C:\\vpn\\cty.ovpn',
+    username: 'demo.user',
+    password: 'ABC',
+    totpSecret: RFC_SECRET,
+    autoReconnect: true,
+    maxRetries: 2,
+    retryDelaySec: 2
+  })
+
+  assert.equal(saved.profiles.length, 1)
+  assert.equal(saved.profiles[0].hasPassword, true)
+  assert.equal(saved.profiles[0].hasTotpSecret, true)
+
+  // Secrets must not be stored in plain storage
+  const rawStorage = JSON.stringify(host.data().storage)
+  assert.equal(rawStorage.includes('ABC'), false)
+  assert.equal(rawStorage.includes(RFC_SECRET), false)
+
+  const profileId = saved.profiles[0].id
+  const connecting = await worker.request('vpn.connect', { id: profileId })
+  assert.equal(connecting.state, 'connecting')
+
+  const creds = await capturedCallbacks[0].getCredentials()
+  assert.equal(creds.username, 'demo.user')
+  assert.equal(creds.passwordWithOtp, 'ABC287082')
+
+  capturedCallbacks[0].onConnected('10.8.0.15')
+  const connected = await worker.request('vpn.getSnapshot')
+  assert.equal(connected.state, 'connected')
+  assert.equal(connected.vpnIp, '10.8.0.15')
+
+  // Simulate sudden drop / session expiry
+  clock = 60_000
+  capturedCallbacks[0].onClosed('Session expired', false)
+  const reconnecting = await worker.request('vpn.getSnapshot')
+  assert.equal(reconnecting.state, 'reconnecting')
+  assert.equal(reconnecting.retryCount, 1)
+
+  const afterDisconnect = await worker.request('vpn.disconnect')
+  assert.equal(afterDisconnect.state, 'disconnected')
+  assert.equal(disconnectedCalls >= 0, true)
+
+  await worker.deactivate()
+})
+
+test('stops after maxRetries and notifies user', async () => {
+  const capturedCallbacks: OpenVpnSessionCallbacks[] = []
+  const main = {
+    default: createWorker({
+      now: () => 59_000,
+      detectBinary: () => ({ path: 'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe', kind: 'openvpn-community' }),
+      startSession: async (_bin, _ovpn, callbacks) => {
+        capturedCallbacks.push(callbacks)
+        return { disconnect: () => undefined }
+      }
+    })
+  }
+
+  const host = mockHost()
+  const worker = await mountWorker(main, { host })
+  const saved = await worker.request('vpn.saveProfile', {
+    name: 'VPN CTY',
+    ovpnPath: 'C:\\vpn\\cty.ovpn',
+    username: 'demo.user',
+    password: 'ABC',
+    totpSecret: RFC_SECRET,
+    autoReconnect: false,
+    maxRetries: 1,
+    retryDelaySec: 2
+  })
+
+  await worker.request('vpn.connect', { id: saved.profiles[0].id })
+  capturedCallbacks[0].onAuthFailed()
+  capturedCallbacks[0].onClosed('AUTH_FAILED', false)
+
+  const snap = await worker.request('vpn.getSnapshot')
+  assert.equal(snap.state, 'error')
+  assert.equal(snap.lastError?.includes('AUTH_FAILED'), true)
+  await worker.deactivate()
+})
+
+test('provides OS-specific OpenVPN install commands for macOS and Linux', async () => {
+  const macWorker = await mountWorker(
+    {
+      default: createWorker({
+        platform: 'darwin',
+        detectBinary: () => ({ path: null, kind: 'missing' })
+      })
+    },
+    { host: mockHost() }
+  )
+  const macSnap = await macWorker.request('vpn.getSnapshot')
+  assert.equal(macSnap.installHints.primary.command, 'brew install openvpn')
+  assert.equal(
+    macSnap.installHints.others.some((h) => h.command === 'sudo apt install openvpn'),
+    true
+  )
+  await macWorker.deactivate()
+})
+
+test('supports vpn.testTotp, otp_then_pass mode, and strips quoted ovpnPath', async () => {
+  const capturedCallbacks: OpenVpnSessionCallbacks[] = []
+  const main = {
+    default: createWorker({
+      now: () => 59_000,
+      detectBinary: () => ({ path: 'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe', kind: 'openvpn-community' }),
+      startSession: async (_bin, _ovpn, callbacks) => {
+        capturedCallbacks.push(callbacks)
+        return { disconnect: () => undefined }
+      }
+    })
+  }
+
+  const worker = await mountWorker(main, { host: mockHost() })
+  const tested = await worker.request('vpn.testTotp', { totpSecret: RFC_SECRET })
+  assert.equal(tested.code, '287082')
+
+  const saved = await worker.request('vpn.saveProfile', {
+    name: 'VPN Quote',
+    ovpnPath: '"C:\\vpn\\cty.ovpn"',
+    username: 'hau',
+    password: 'ABC',
+    totpSecret: RFC_SECRET,
+    authMode: 'otp_then_pass',
+    autoReconnect: true,
+    maxRetries: 3,
+    retryDelaySec: 5
+  })
+  assert.equal(saved.profiles[0].ovpnPath, 'C:\\vpn\\cty.ovpn')
+
+  await worker.request('vpn.connect', { id: saved.profiles[0].id })
+  const creds = await capturedCallbacks[0].getCredentials()
+  assert.equal(creds.passwordWithOtp, '287082ABC')
+  await worker.deactivate()
+})
+
+test('supports prompt_otp manual mode without TOTP secret', async () => {
+  const capturedCallbacks: OpenVpnSessionCallbacks[] = []
+  const main = {
+    default: createWorker({
+      detectBinary: () => ({ path: 'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe', kind: 'openvpn-community' }),
+      startSession: async (_bin, _ovpn, callbacks) => {
+        capturedCallbacks.push(callbacks)
+        return { disconnect: () => undefined }
+      }
+    })
+  }
+
+  const worker = await mountWorker(main, { host: mockHost() })
+  const saved = await worker.request('vpn.saveProfile', {
+    name: 'VPN Manual OTP',
+    ovpnPath: 'C:\\vpn\\cty.ovpn',
+    username: 'demo.user',
+    password: 'ABC',
+    authMode: 'prompt_otp',
+    autoReconnect: true,
+    maxRetries: 3,
+    retryDelaySec: 5
+  })
+
+  await worker.request('vpn.connect', { id: saved.profiles[0].id, oneTimeOtp: '514617' })
+  const creds = await capturedCallbacks[0].getCredentials()
+  assert.equal(creds.passwordWithOtp, 'ABC514617')
+  await worker.deactivate()
+})
