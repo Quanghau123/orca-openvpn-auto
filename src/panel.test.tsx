@@ -11,6 +11,8 @@ function baseSnapshot(overrides: Partial<VpnSnapshot> = {}): VpnSnapshot {
     connectedAt: null,
     lastReconnectAt: null,
     retryCount: 0,
+    retryCycle: 0,
+    cooldownUntil: null,
     lastError: null,
     binaryPath: 'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe',
     binaryKind: 'openvpn-community',
@@ -27,13 +29,18 @@ function baseSnapshot(overrides: Partial<VpnSnapshot> = {}): VpnSnapshot {
   }
 }
 
-test('shows missing binary warning and creates a new VPN profile', async () => {
+test('shows missing binary warning and creates a new VPN profile via file picker and checkboxes', async () => {
   let state = baseSnapshot({ binaryPath: null, binaryKind: 'missing' })
+  let savedPayload: Record<string, unknown> | null = null
 
   const host = mockHost({
     requests: {
       'vpn.getSnapshot': () => state,
+      'vpn.pickFile': ({ kind }) => ({
+        path: kind === 'ovpn' ? 'C:\\picked\\cty.ovpn' : 'C:\\picked\\qr.png'
+      }),
       'vpn.saveProfile': (input) => {
+        savedPayload = input as unknown as Record<string, unknown>
         state = baseSnapshot({
           binaryPath: 'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe',
           binaryKind: 'openvpn-community',
@@ -46,12 +53,17 @@ test('shows missing binary warning and creates a new VPN profile', async () => {
               ovpnPath: input.ovpnPath,
               username: input.username,
               authMode: input.authMode ?? 'pass_then_otp',
+              usePassword: input.usePassword ?? true,
+              useOtp: input.useOtp ?? true,
+              autoTotp: input.autoTotp ?? true,
+              otpFirst: input.otpFirst ?? false,
               totpAlgorithm: input.totpAlgorithm ?? 'sha1',
               totpDigits: input.totpDigits ?? 6,
               totpPeriod: input.totpPeriod ?? 30,
               autoReconnect: input.autoReconnect,
               maxRetries: input.maxRetries,
               retryDelaySec: input.retryDelaySec,
+              cooldownDelaySec: input.cooldownDelaySec ?? 120,
               hasPassword: Boolean(input.password),
               hasTotpSecret: Boolean(input.totpSecret)
             }
@@ -67,13 +79,19 @@ test('shows missing binary warning and creates a new VPN profile', async () => {
 
   await view.press({ text: 'Thêm profile' })
   await view.type({ label: 'Tên hiển thị' }, 'VPN CTY')
-  await view.type({ label: 'Đường dẫn file .ovpn' }, 'C:\\vpn\\cty.ovpn')
+  await view.press({ text: 'Chọn file...' })
   await view.type({ label: 'Username' }, 'demo.user')
   await view.type({ label: 'Password tĩnh' }, 'ABC')
   await view.type({ label: 'TOTP Secret' }, 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ')
+  await view.toggle({ label: 'Đặt mã OTP trước Password' })
   await view.press({ text: 'Lưu profile' })
   await view.settled()
 
+  assert.equal((savedPayload as { ovpnPath?: string } | null)?.ovpnPath, 'C:\\picked\\cty.ovpn')
+  assert.equal((savedPayload as { authMode?: string } | null)?.authMode, 'otp_then_pass')
+  assert.equal((savedPayload as { maxRetries?: number } | null)?.maxRetries, 3)
+  assert.equal((savedPayload as { retryDelaySec?: number } | null)?.retryDelaySec, 10)
+  assert.equal((savedPayload as { cooldownDelaySec?: number } | null)?.cooldownDelaySec, 120)
   assert.notEqual(view.find({ label: 'VPN CTY' }), null, JSON.stringify(view.tree()))
   assert.notEqual(view.find({ text: 'Có TOTP' }), null, JSON.stringify(view.tree()))
   assert.deepEqual(view.errors, [])

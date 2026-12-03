@@ -194,3 +194,65 @@ test('supports prompt_otp manual mode without TOTP secret', async () => {
   assert.equal(creds.passwordWithOtp, 'ABC514617')
   await worker.deactivate()
 })
+
+test('supports vpn.pickFile, otp_only checkbox mode, and 2-tier cooldown anti-spam', async () => {
+  const capturedCallbacks: OpenVpnSessionCallbacks[] = []
+  let clock = 59_000
+  const main = {
+    default: createWorker({
+      now: () => clock,
+      detectBinary: () => ({
+        path: 'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe',
+        kind: 'openvpn-community'
+      }),
+      pickFile: async (kind) => (kind === 'ovpn' ? 'C:\\picked\\alta.ovpn' : null),
+      startSession: async (_bin, _ovpn, callbacks) => {
+        capturedCallbacks.push(callbacks)
+        return { disconnect: () => undefined }
+      }
+    })
+  }
+
+  const worker = await mountWorker(main, { host: mockHost() })
+  const picked = await worker.request('vpn.pickFile', { kind: 'ovpn' })
+  assert.equal(picked.path, 'C:\\picked\\alta.ovpn')
+
+  const saved = await worker.request('vpn.saveProfile', {
+    name: 'VPN OTP Only',
+    ovpnPath: picked.path!,
+    username: 'hau.nq',
+    usePassword: false,
+    useOtp: true,
+    autoTotp: true,
+    otpFirst: false,
+    totpSecret: RFC_SECRET,
+    autoReconnect: true,
+    maxRetries: 1,
+    retryDelaySec: 10,
+    cooldownDelaySec: 120
+  })
+
+  assert.equal(saved.profiles[0].authMode, 'otp_only')
+  assert.equal(saved.profiles[0].cooldownDelaySec, 120)
+
+  await worker.request('vpn.connect', { id: saved.profiles[0].id })
+  const creds = await capturedCallbacks[0].getCredentials()
+  assert.equal(creds.passwordWithOtp, '287082')
+
+  // Failure 1 -> retry 1/1 in burst
+  capturedCallbacks[0].onClosed('Dropped', false)
+  let snap = await worker.request('vpn.getSnapshot')
+  assert.equal(snap.state, 'reconnecting')
+  assert.equal(snap.retryCount, 1)
+  assert.equal(snap.cooldownUntil, null)
+
+  // Failure 2 (maxRetries=1 reached) -> enters 120s anti-spam cooldown
+  capturedCallbacks[0].onClosed('Dropped again', false)
+  snap = await worker.request('vpn.getSnapshot')
+  assert.equal(snap.state, 'reconnecting')
+  assert.equal(snap.retryCount, 0)
+  assert.equal(snap.retryCycle, 1)
+  assert.equal(snap.cooldownUntil, clock + 120_000)
+
+  await worker.deactivate()
+})

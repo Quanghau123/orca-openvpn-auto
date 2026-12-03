@@ -1,13 +1,16 @@
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
   Card,
+  Checkbox,
   Code,
   Collapsible,
   EmptyState,
   Field,
+  Grid,
   Heading,
   IconButton,
   Input,
@@ -22,19 +25,25 @@ import {
   Spinner,
   Stack,
   Switch,
+  Tab,
+  Tabs,
   Text,
   type PanelContext
 } from 'orca'
-import type {
-  AuthCombineMode,
-  OtpPreview,
-  TotpAlgorithm,
-  VpnProfileSummary,
-  VpnSnapshot,
-  VpnStatusState
+import {
+  authModeToFlags,
+  describeAuthFlags,
+  flagsToAuthMode,
+  type AuthFlags,
+  type OtpPreview,
+  type TotpAlgorithm,
+  type VpnProfileSummary,
+  type VpnSnapshot,
+  type VpnStatusState
 } from './protocol'
 
 const snapshotAtom = atom<VpnSnapshot | null>(null)
+const activeTabAtom = atom('activeTab', 'profiles')
 const formOpenAtom = atom('formOpen', false)
 const editingIdAtom = atom<string | null>('editingId', null)
 const nameAtom = atom('formName', '')
@@ -42,13 +51,19 @@ const ovpnPathAtom = atom('formOvpnPath', '')
 const usernameAtom = atom('formUsername', '')
 const passwordAtom = atom('')
 const totpSecretAtom = atom('')
-const authModeAtom = atom<AuthCombineMode>('formAuthMode', 'pass_then_otp')
+
+const usePasswordAtom = atom('formUsePassword', true)
+const useOtpAtom = atom('formUseOtp', true)
+const autoTotpAtom = atom('formAutoTotp', true)
+const otpFirstAtom = atom('formOtpFirst', false)
+
 const totpAlgorithmAtom = atom<TotpAlgorithm>('formTotpAlg', 'sha1')
 const totpDigitsAtom = atom('formTotpDigits', '6')
 const totpPeriodAtom = atom('formTotpPeriod', '30')
 const autoReconnectAtom = atom('formAutoReconnect', true)
-const maxRetriesAtom = atom('formMaxRetries', '5')
-const retryDelayAtom = atom('formRetryDelay', '5')
+const maxRetriesAtom = atom('formMaxRetries', '3')
+const retryDelayAtom = atom('formRetryDelay', '10')
+const cooldownDelayAtom = atom('formCooldownDelay', '120')
 
 const formErrorAtom = atom<string | null>(null)
 const formOtpTestAtom = atom<OtpPreview | null>(null)
@@ -58,17 +73,32 @@ const manualOtpByProfileAtom = atom<Record<string, string>>({})
 const actionBusyAtom = atom(false)
 const otpPreviewAtom = atom<{ profileName: string; data: OtpPreview } | null>(null)
 
-function stateBadge(state: VpnStatusState): {
+function readFormAuthFlags(): AuthFlags {
+  return {
+    usePassword: read(usePasswordAtom),
+    useOtp: read(useOtpAtom),
+    autoTotp: read(autoTotpAtom),
+    otpFirst: read(otpFirstAtom)
+  }
+}
+
+function stateBadge(
+  state: VpnStatusState,
+  cooldownUntil: number | null
+): {
   label: string
   tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 } {
+  if (state === 'reconnecting' && cooldownUntil !== null) {
+    return { label: 'Nghỉ chống spam...', tone: 'warning' }
+  }
   switch (state) {
     case 'connected':
       return { label: 'Đã kết nối', tone: 'success' }
     case 'connecting':
       return { label: 'Đang kết nối...', tone: 'accent' }
     case 'reconnecting':
-      return { label: 'Đang tự kết nối lại...', tone: 'warning' }
+      return { label: 'Đang thử lại...', tone: 'warning' }
     case 'error':
       return { label: 'Lỗi kết nối', tone: 'danger' }
     default:
@@ -83,32 +113,41 @@ function openCreateForm(): void {
   set(usernameAtom, '')
   set(passwordAtom, '')
   set(totpSecretAtom, '')
-  set(authModeAtom, 'pass_then_otp')
+  set(usePasswordAtom, true)
+  set(useOtpAtom, true)
+  set(autoTotpAtom, true)
+  set(otpFirstAtom, false)
   set(totpAlgorithmAtom, 'sha1')
   set(totpDigitsAtom, '6')
   set(totpPeriodAtom, '30')
   set(autoReconnectAtom, true)
-  set(maxRetriesAtom, '5')
-  set(retryDelayAtom, '5')
+  set(maxRetriesAtom, '3')
+  set(retryDelayAtom, '10')
+  set(cooldownDelayAtom, '120')
   set(formErrorAtom, null)
   set(formOtpTestAtom, null)
   set(formOpenAtom, true)
 }
 
 function openEditForm(profile: VpnProfileSummary): void {
+  const fallbackFlags = authModeToFlags(profile.authMode)
   set(editingIdAtom, profile.id)
   set(nameAtom, profile.name)
   set(ovpnPathAtom, profile.ovpnPath)
   set(usernameAtom, profile.username)
   set(passwordAtom, '')
   set(totpSecretAtom, '')
-  set(authModeAtom, profile.authMode)
+  set(usePasswordAtom, profile.usePassword ?? fallbackFlags.usePassword)
+  set(useOtpAtom, profile.useOtp ?? fallbackFlags.useOtp)
+  set(autoTotpAtom, profile.autoTotp ?? fallbackFlags.autoTotp)
+  set(otpFirstAtom, profile.otpFirst ?? fallbackFlags.otpFirst)
   set(totpAlgorithmAtom, profile.totpAlgorithm)
   set(totpDigitsAtom, String(profile.totpDigits))
   set(totpPeriodAtom, String(profile.totpPeriod))
   set(autoReconnectAtom, profile.autoReconnect)
   set(maxRetriesAtom, String(profile.maxRetries))
   set(retryDelayAtom, String(profile.retryDelaySec))
+  set(cooldownDelayAtom, String(profile.cooldownDelaySec ?? 120))
   set(formErrorAtom, null)
   set(formOtpTestAtom, null)
   set(formOpenAtom, true)
@@ -124,7 +163,31 @@ function closeForm(): void {
   set(formOtpTestAtom, null)
 }
 
-async function importQr(source: { source: 'clipboard' } | { source: 'file'; path: string }): Promise<void> {
+async function browseFile(kind: 'ovpn' | 'image'): Promise<void> {
+  if (read(actionBusyAtom)) return
+  set(actionBusyAtom, true)
+  set(formErrorAtom, null)
+  try {
+    const res = await plugin.request('vpn.pickFile', { kind })
+    if (!res.path) return
+    if (kind === 'ovpn') {
+      set(ovpnPathAtom, res.path)
+    } else {
+      set(qrImagePathAtom, res.path)
+      set(actionBusyAtom, false)
+      await importQr({ source: 'file', path: res.path })
+      return
+    }
+  } catch (err) {
+    set(formErrorAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(actionBusyAtom, false)
+  }
+}
+
+async function importQr(
+  source: { source: 'clipboard' } | { source: 'file'; path: string }
+): Promise<void> {
   if (read(actionBusyAtom)) return
   set(actionBusyAtom, true)
   set(formErrorAtom, null)
@@ -173,6 +236,8 @@ async function saveProfile(): Promise<void> {
     const editingId = read(editingIdAtom)
     const password = read(passwordAtom)
     const totpSecret = read(totpSecretAtom)
+    const flags = readFormAuthFlags()
+    const rawCooldown = Number(read(cooldownDelayAtom))
     const payload = {
       ...(editingId ? { id: editingId } : {}),
       name: read(nameAtom),
@@ -180,13 +245,15 @@ async function saveProfile(): Promise<void> {
       username: read(usernameAtom),
       ...(password ? { password } : {}),
       ...(totpSecret ? { totpSecret } : {}),
-      authMode: read(authModeAtom),
+      authMode: flagsToAuthMode(flags),
+      ...flags,
       totpAlgorithm: read(totpAlgorithmAtom),
       totpDigits: Number(read(totpDigitsAtom)) || 6,
       totpPeriod: Number(read(totpPeriodAtom)) || 30,
       autoReconnect: read(autoReconnectAtom),
-      maxRetries: Number(read(maxRetriesAtom)) || 5,
-      retryDelaySec: Number(read(retryDelayAtom)) || 5
+      maxRetries: Number(read(maxRetriesAtom)) || 3,
+      retryDelaySec: Number(read(retryDelayAtom)) || 10,
+      cooldownDelaySec: Number.isFinite(rawCooldown) ? rawCooldown : 120
     }
     const next = await plugin.request('vpn.saveProfile', payload)
     set(snapshotAtom, next)
@@ -260,6 +327,51 @@ function formatLogTime(ms: number): string {
   return `${hh}:${mm}:${ss}`
 }
 
+function profileAuthBadges(p: VpnProfileSummary): {
+  passLabel: string
+  passTone: 'success' | 'warning' | 'neutral'
+  otpLabel: string
+  otpTone: 'success' | 'accent' | 'neutral'
+  retryLabel: string
+  retryTone: 'accent' | 'neutral'
+} {
+  const flags = {
+    usePassword: p.usePassword ?? authModeToFlags(p.authMode).usePassword,
+    useOtp: p.useOtp ?? authModeToFlags(p.authMode).useOtp,
+    autoTotp: p.autoTotp ?? authModeToFlags(p.authMode).autoTotp,
+    otpFirst: p.otpFirst ?? authModeToFlags(p.authMode).otpFirst
+  }
+  const passLabel = !flags.usePassword
+    ? 'Không dùng pass'
+    : p.hasPassword
+      ? 'Đã lưu pass'
+      : 'Thiếu pass'
+  const passTone = !flags.usePassword ? 'neutral' : p.hasPassword ? 'success' : 'warning'
+
+  let otpLabel = 'Không OTP'
+  let otpTone: 'success' | 'accent' | 'neutral' = 'neutral'
+  if (flags.useOtp && !flags.autoTotp) {
+    otpLabel = 'OTP thủ công'
+    otpTone = 'accent'
+  } else if (flags.useOtp && flags.autoTotp) {
+    otpLabel = p.hasTotpSecret ? 'Có TOTP' : 'Chưa có TOTP'
+    otpTone = p.hasTotpSecret ? 'success' : 'neutral'
+  }
+
+  const isManualOtp = flags.useOtp && !flags.autoTotp
+  const cooldown = p.cooldownDelaySec ?? 120
+  const retryLabel = isManualOtp
+    ? 'Không tự reconnect'
+    : p.autoReconnect
+      ? cooldown > 0
+        ? `Auto ${p.maxRetries}x/${p.retryDelaySec}s · nghỉ ${cooldown}s`
+        : `Auto ${p.maxRetries}x/${p.retryDelaySec}s`
+      : 'Thủ công'
+  const retryTone = p.autoReconnect && !isManualOtp ? 'accent' : 'neutral'
+
+  return { passLabel, passTone, otpLabel, otpTone, retryLabel, retryTone }
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('vpn.snapshot', (next) => set(snapshotAtom, next)))
   void plugin.request('vpn.getSnapshot').then((next) => set(snapshotAtom, next))
@@ -278,7 +390,7 @@ export default function Panel() {
     )
   }
 
-  const badge = stateBadge(snap.state)
+  const badge = stateBadge(snap.state, snap.cooldownUntil)
   const isBusy = read(actionBusyAtom)
   const isFormOpen = read(formOpenAtom)
   const editingId = read(editingIdAtom)
@@ -287,7 +399,7 @@ export default function Panel() {
   const showSecrets = read(showSecretsAtom)
   const manualOtpMap = read(manualOtpByProfileAtom)
   const otpPreview = read(otpPreviewAtom)
-  const authMode = read(authModeAtom)
+  const flags = readFormAuthFlags()
   const totpDraft = read(totpSecretAtom).trim()
   const looksLikeOneTimeCode = /^\d{6,8}$/.test(totpDraft)
   const isRunning =
@@ -300,16 +412,57 @@ export default function Panel() {
   if (snap.vpnIp) {
     kvItems.push({ label: 'IP VPN', value: snap.vpnIp })
   }
-  if (snap.retryCount > 0) {
-    kvItems.push({ label: 'Thử lại', value: `${snap.retryCount}` })
+  if (snap.retryCount > 0 || snap.retryCycle > 0) {
+    kvItems.push({
+      label: 'Phục hồi',
+      value: `Đợt #${snap.retryCycle + 1} · lần ${snap.retryCount}`
+    })
   }
 
   return (
     <Stack gap="md">
-      <Row justify="between" align="center">
-        <Heading level={2}>VPN Auto</Heading>
-        <Badge tone={badge.tone}>{badge.label}</Badge>
-      </Row>
+      <Box padding="sm" border radius="md" background="card">
+        <Stack gap="xs">
+          <Row justify="between" align="center">
+            <Row gap="xs" align="center">
+              <Heading level={2}>VPN Auto</Heading>
+              <Badge tone={badge.tone}>{badge.label}</Badge>
+            </Row>
+            {isRunning ? (
+              <Button
+                size="xs"
+                tone="danger"
+                variant="outline"
+                icon="stop"
+                disabled={isBusy}
+                onPress={disconnectVpn}
+              >
+                {snap.cooldownUntil !== null ? 'Hủy chờ' : 'Ngắt kết nối'}
+              </Button>
+            ) : null}
+          </Row>
+
+          {kvItems.length > 0 ? <KeyValue items={kvItems} /> : null}
+
+          {snap.connectedAt !== null ? (
+            <Text size="xs" muted>
+              Đã kết nối: <RelativeTime at={snap.connectedAt} />
+            </Text>
+          ) : null}
+
+          {snap.cooldownUntil !== null ? (
+            <Text size="xs" tone="warning">
+              Tạm nghỉ chống spam server; tự thử lại <RelativeTime at={snap.cooldownUntil} />
+            </Text>
+          ) : null}
+
+          {snap.lastReconnectAt !== null ? (
+            <Text size="xs" muted>
+              Tự đăng nhập lại gần nhất: <RelativeTime at={snap.lastReconnectAt} />
+            </Text>
+          ) : null}
+        </Stack>
+      </Box>
 
       {snap.binaryKind === 'missing' ? (
         <Callout tone="warning" title="Chưa thấy OpenVPN CLI" icon="warning">
@@ -340,42 +493,10 @@ export default function Panel() {
       ) : null}
 
       {snap.lastError ? (
-        <Callout tone="danger" title="Lỗi gần nhất" icon="error">
+        <Callout tone="danger" title="Thông báo gần nhất" icon="error">
           <Text size="xs">{snap.lastError}</Text>
         </Callout>
       ) : null}
-
-      {(kvItems.length > 0 || snap.connectedAt !== null || snap.lastReconnectAt !== null) && (
-        <Card>
-          <Stack gap="xs">
-            {kvItems.length > 0 ? <KeyValue items={kvItems} /> : null}
-            {snap.connectedAt !== null ? (
-              <Text size="xs" muted>
-                Đã kết nối: <RelativeTime at={snap.connectedAt} />
-              </Text>
-            ) : null}
-            {snap.lastReconnectAt !== null ? (
-              <Text size="xs" muted>
-                Tự đăng nhập lại gần nhất: <RelativeTime at={snap.lastReconnectAt} />
-              </Text>
-            ) : null}
-            {isRunning ? (
-              <Row gap="xs">
-                <Button
-                  size="sm"
-                  tone="danger"
-                  variant="outline"
-                  icon="stop"
-                  disabled={isBusy}
-                  onPress={disconnectVpn}
-                >
-                  Ngắt kết nối
-                </Button>
-              </Row>
-            ) : null}
-          </Stack>
-        </Card>
-      )}
 
       {otpPreview ? (
         <Callout tone="accent" title={`TOTP Authenticator (${otpPreview.profileName})`} icon="check">
@@ -390,316 +511,319 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      <Row justify="between" align="center">
-        <Heading level={3}>Danh sách Profile</Heading>
-        {!isFormOpen ? (
-          <Button size="xs" icon="add" variant="outline" onPress={openCreateForm}>
-            Thêm profile
-          </Button>
-        ) : null}
-      </Row>
-
-      {snap.profiles.length === 0 && !isFormOpen ? (
-        <EmptyState
-          icon="globe"
-          title="Chưa có profile VPN"
-          description="Thêm file .ovpn, username, password tĩnh và TOTP Secret để tự động sinh OTP và kết nối."
-        />
-      ) : null}
-
-      {snap.profiles.map((p) => {
-        const isActive = snap.activeProfileId === p.id && isRunning
-        return (
-          <Card key={p.id} title={p.name} description={`${p.username} · ${p.ovpnPath}`}>
-            <Stack gap="xs">
-              <Row gap="xs" wrap>
-                <Badge tone={p.hasPassword ? 'success' : 'warning'}>
-                  {p.hasPassword ? 'Đã lưu pass' : 'Thiếu pass'}
-                </Badge>
-                <Badge tone={p.hasTotpSecret || p.authMode === 'password_only' || p.authMode === 'prompt_otp' ? 'success' : 'neutral'}>
-                  {p.authMode === 'password_only'
-                    ? 'Chỉ Password'
-                    : p.authMode === 'prompt_otp'
-                      ? 'OTP thủ công'
-                      : p.hasTotpSecret
-                        ? 'Có TOTP'
-                        : 'Chưa có TOTP'}
-                </Badge>
-                <Badge tone={p.autoReconnect && p.authMode !== 'prompt_otp' ? 'accent' : 'neutral'}>
-                  {p.authMode === 'prompt_otp'
-                    ? 'Không tự reconnect'
-                    : p.autoReconnect
-                      ? `Auto-reconnect (${p.maxRetries}x)`
-                      : 'Thủ công'}
-                </Badge>
-              </Row>
-              {p.authMode === 'prompt_otp' && !isActive ? (
-                <Field label="Mã OTP 6 số hiện tại">
-                  <Input
-                    label="Mã OTP 6 số"
-                    labelHidden
-                    placeholder="Nhập mã 6 số (VD: 514617)"
-                    value={manualOtpMap[p.id] ?? ''}
-                    onChange={(v) =>
-                      set(manualOtpByProfileAtom, { ...read(manualOtpByProfileAtom), [p.id]: v })
-                    }
-                  />
-                </Field>
-              ) : null}
-              <Row gap="xs" wrap>
-                {isActive ? (
-                  <Button
-                    size="xs"
-                    tone="danger"
-                    variant="outline"
-                    icon="stop"
-                    disabled={isBusy}
-                    onPress={disconnectVpn}
-                  >
-                    Ngắt
-                  </Button>
-                ) : (
-                  <Button
-                    size="xs"
-                    tone="accent"
-                    icon="play"
-                    disabled={isBusy || snap.binaryKind === 'missing'}
-                    onPress={() => connectProfile(p.id)}
-                  >
-                    Kết nối
-                  </Button>
-                )}
-                {p.hasTotpSecret ? (
-                  <Button size="xs" variant="ghost" onPress={() => previewOtp(p)}>
-                    Xem OTP
-                  </Button>
-                ) : null}
-                <IconButton
-                  icon="edit"
-                  label="Sửa profile"
-                  size="xs"
-                  variant="ghost"
-                  onPress={() => openEditForm(p)}
-                />
-                <IconButton
-                  icon="delete"
-                  label="Xóa profile"
-                  size="xs"
-                  variant="ghost"
-                  tone="danger"
-                  onPress={() => deleteProfile(p.id)}
-                />
-              </Row>
-            </Stack>
-          </Card>
-        )
-      })}
-
       {isFormOpen ? (
         <Card
           title={editingId ? 'Sửa profile VPN' : 'Thêm profile VPN mới'}
           description="Mật khẩu và khóa TOTP được mã hóa qua Windows Credential Manager; plugin tự sinh mã OTP nội bộ."
         >
-          <Stack gap="sm">
+          <Stack gap="md">
             {formError ? (
-              <Callout tone="danger" title="Không hợp lệ">
+              <Callout tone="danger" title="Không hợp lệ" icon="error">
                 <Text size="xs">{formError}</Text>
               </Callout>
             ) : null}
-            <Field label="Tên hiển thị" required>
-              <Input
-                label="Tên hiển thị"
-                labelHidden
-                placeholder="VD: VPN Công ty"
-                value={read(nameAtom)}
-                onChange={(v) => set(nameAtom, v)}
-              />
-            </Field>
-            <Field label="Đường dẫn file .ovpn" required>
-              <Input
-                label="Đường dẫn file .ovpn"
-                labelHidden
-                placeholder="C:\\Users\\...\\company.ovpn"
-                value={read(ovpnPathAtom)}
-                onChange={(v) => set(ovpnPathAtom, v)}
-              />
-            </Field>
-            <Field label="Username" required>
-              <Input
-                label="Username"
-                labelHidden
-                placeholder="username"
-                value={read(usernameAtom)}
-                onChange={(v) => set(usernameAtom, v)}
-              />
-            </Field>
-            <Field
-              label="Password tĩnh"
-              required={!editingId}
-              description={editingId ? 'Để trống nếu giữ nguyên mật khẩu đã lưu.' : undefined}
-            >
-              <Input
-                label="Password tĩnh"
-                labelHidden
-                type={showSecrets ? 'text' : 'password'}
-                placeholder={editingId ? '•••••••• (giữ nguyên nếu để trống)' : 'Nhập password tĩnh'}
-                value={read(passwordAtom)}
-                onChange={(v) => set(passwordAtom, v)}
-              />
-            </Field>
-            <Field label="Kiểu xác thực">
-              <Select
-                label="Kiểu xác thực"
-                labelHidden
-                value={authMode}
-                options={[
-                  { value: 'pass_then_otp', label: 'Password + TOTP tự động (khuyên dùng)' },
-                  { value: 'otp_then_pass', label: 'TOTP + Password tự động' },
-                  { value: 'prompt_otp', label: 'Nhập tay mã OTP 6 số khi kết nối (chưa cần Secret)' },
-                  { value: 'password_only', label: 'Chỉ dùng Password (không OTP)' }
-                ]}
-                onChange={(v) => set(authModeAtom, v as AuthCombineMode)}
-              />
-            </Field>
-            <Switch
-              label="Hiện mật khẩu & khóa TOTP khi nhập"
-              checked={showSecrets}
-              onChange={(checked) => set(showSecretsAtom, checked)}
-            />
-            {authMode === 'pass_then_otp' || authMode === 'otp_then_pass' ? (
+
+            <Box padding="sm" border radius="md" background="muted">
               <Stack gap="sm">
-                <Card
-                  title="Nhập nhanh từ ảnh mã QR"
-                  description="Chụp ảnh / Copy ảnh QR công ty cấp rồi bấm Dán từ Clipboard, hoặc nhập đường dẫn file ảnh (.png, .jpg)."
-                >
-                  <Stack gap="xs">
-                    <Row gap="xs" wrap>
-                      <Button
-                        size="xs"
-                        tone="accent"
-                        variant="outline"
-                        disabled={isBusy}
-                        onPress={() => importQr({ source: 'clipboard' })}
-                      >
-                        Dán QR từ Clipboard
-                      </Button>
-                    </Row>
-                    <Row gap="xs" align="center">
-                      <Input
-                        label="Đường dẫn file ảnh QR"
-                        labelHidden
-                        placeholder="C:\\Users\\...\\qr.png"
-                        value={read(qrImagePathAtom)}
-                        onChange={(v) => set(qrImagePathAtom, v)}
-                      />
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={isBusy || !read(qrImagePathAtom).trim()}
-                        onPress={() => importQr({ source: 'file', path: read(qrImagePathAtom) })}
-                      >
-                        Đọc file QR
-                      </Button>
-                    </Row>
-                  </Stack>
-                </Card>
-                <Field
-                  label="TOTP Secret (Authenticator)"
-                  description="Dán khóa gốc Base32 (VD: JBSWY3DPEHPK3PXP) hoặc URI otpauth://totp/... — không phải mã 6 số đang nhảy."
-                  error={
-                    looksLikeOneTimeCode
-                      ? 'Bạn đang nhập mã 6–8 số tức thời (hết hạn sau 30s). Hãy dán khóa gốc Base32 / otpauth://... hoặc đổi Kiểu xác thực sang "Nhập tay mã OTP 6 số".'
-                      : undefined
-                  }
-                >
+                <Text size="xs" weight="semibold">
+                  1. Thông tin kết nối
+                </Text>
+                <Field label="Tên hiển thị" required>
                   <Input
-                    label="TOTP Secret"
+                    label="Tên hiển thị"
                     labelHidden
-                    type={showSecrets ? 'text' : 'password'}
-                    invalid={looksLikeOneTimeCode}
-                    placeholder={
-                      editingId
-                        ? 'Để trống nếu giữ nguyên khóa TOTP đã lưu'
-                        : 'Base32 secret hoặc otpauth://totp/...'
-                    }
-                    value={read(totpSecretAtom)}
-                    onChange={(v) => set(totpSecretAtom, v)}
+                    placeholder="VD: VPN Công ty"
+                    value={read(nameAtom)}
+                    onChange={(v) => set(nameAtom, v)}
                   />
                 </Field>
-                {totpDraft.length > 0 ? (
-                  <Row gap="xs" align="center" wrap>
-                    <Button size="xs" variant="outline" onPress={testFormTotp}>
-                      Thử sinh mã OTP
-                    </Button>
-                    {formOtpTest ? (
-                      <Text size="xs" tone="success" weight="semibold">
-                        Mã hiện tại: <Code>{formOtpTest.code}</Code> (còn {formOtpTest.remainingSec}s)
-                      </Text>
-                    ) : null}
-                  </Row>
-                ) : null}
-                <Collapsible title="Cấu hình TOTP nâng cao (mặc định SHA1 · 6 số · 30s)" defaultOpen={false}>
-                  <Stack gap="xs">
-                    <Field label="Thuật toán Hash">
-                      <Select
-                        label="Thuật toán Hash"
+                <Field
+                  label="Đường dẫn file .ovpn"
+                  required
+                  description="Bấm Chọn file... để duyệt trực tiếp từ máy hoặc dán đường dẫn."
+                >
+                  <Row gap="xs" align="center">
+                    <Box grow>
+                      <Input
+                        label="Đường dẫn file .ovpn"
                         labelHidden
-                        value={read(totpAlgorithmAtom)}
-                        options={[
-                          { value: 'sha1', label: 'SHA-1 (chuẩn mặc định)' },
-                          { value: 'sha256', label: 'SHA-256' },
-                          { value: 'sha512', label: 'SHA-512' }
-                        ]}
-                        onChange={(v) => set(totpAlgorithmAtom, v as TotpAlgorithm)}
+                        placeholder="C:\\Users\\...\\company.ovpn"
+                        value={read(ovpnPathAtom)}
+                        onChange={(v) => set(ovpnPathAtom, v)}
                       />
-                    </Field>
-                    <Row gap="sm">
-                      <Field label="Số chữ số (6–8)">
-                        <Input
-                          label="Số chữ số"
-                          labelHidden
-                          value={read(totpDigitsAtom)}
-                          onChange={(v) => set(totpDigitsAtom, v)}
-                        />
-                      </Field>
-                      <Field label="Chu kỳ giây (30)">
-                        <Input
-                          label="Chu kỳ giây"
-                          labelHidden
-                          value={read(totpPeriodAtom)}
-                          onChange={(v) => set(totpPeriodAtom, v)}
-                        />
-                      </Field>
-                    </Row>
-                  </Stack>
-                </Collapsible>
+                    </Box>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon="folder"
+                      disabled={isBusy}
+                      onPress={() => browseFile('ovpn')}
+                    >
+                      Chọn file...
+                    </Button>
+                  </Row>
+                </Field>
+                <Field label="Username" required>
+                  <Input
+                    label="Username"
+                    labelHidden
+                    placeholder="username"
+                    value={read(usernameAtom)}
+                    onChange={(v) => set(usernameAtom, v)}
+                  />
+                </Field>
               </Stack>
-            ) : null}
-            <Switch
-              label="Tự động đăng nhập lại khi hết hạn / rớt mạng"
-              checked={read(autoReconnectAtom)}
-              onChange={(checked) => set(autoReconnectAtom, checked)}
-            />
-            <Row gap="sm">
-              <Field label="Thử lại tối đa (lần)">
-                <Input
-                  label="Thử lại tối đa"
-                  labelHidden
-                  value={read(maxRetriesAtom)}
-                  onChange={(v) => set(maxRetriesAtom, v)}
+            </Box>
+
+            <Box padding="sm" border radius="md" background="muted">
+              <Stack gap="sm">
+                <Row justify="between" align="center" wrap>
+                  <Text size="xs" weight="semibold">
+                    2. Kiểu xác thực (tích chọn để kết hợp)
+                  </Text>
+                  <Badge tone="accent">{describeAuthFlags(flags)}</Badge>
+                </Row>
+
+                <Checkbox
+                  label="Gửi kèm Password tĩnh"
+                  description="Gửi kèm mật khẩu cố định của tài khoản VPN."
+                  checked={flags.usePassword}
+                  onChange={(checked) => set(usePasswordAtom, checked)}
                 />
-              </Field>
-              <Field label="Chờ mỗi lần (giây)">
-                <Input
-                  label="Chờ mỗi lần"
-                  labelHidden
-                  value={read(retryDelayAtom)}
-                  onChange={(v) => set(retryDelayAtom, v)}
+
+                {flags.usePassword ? (
+                  <Field
+                    label="Password tĩnh"
+                    required={!editingId}
+                    description={editingId ? 'Để trống nếu giữ nguyên mật khẩu đã lưu.' : undefined}
+                  >
+                    <Input
+                      label="Password tĩnh"
+                      labelHidden
+                      type={showSecrets ? 'text' : 'password'}
+                      placeholder={editingId ? '•••••••• (giữ nguyên nếu để trống)' : 'Nhập password tĩnh'}
+                      value={read(passwordAtom)}
+                      onChange={(v) => set(passwordAtom, v)}
+                    />
+                  </Field>
+                ) : null}
+
+                <Checkbox
+                  label="Ghép thêm mã OTP (2FA)"
+                  description="Ghép thêm mã xác thực 6–8 số một lần khi đăng nhập VPN."
+                  checked={flags.useOtp}
+                  onChange={(checked) => set(useOtpAtom, checked)}
                 />
-              </Field>
-            </Row>
+
+                {flags.useOtp ? (
+                  <Box padding="sm" border radius="sm" background="card">
+                    <Stack gap="sm">
+                      <Checkbox
+                        label="Tự sinh OTP từ TOTP Secret / QR"
+                        description="Bỏ tích nếu bạn muốn nhập tay mã 6 số mỗi khi bấm Kết nối."
+                        checked={flags.autoTotp}
+                        onChange={(checked) => set(autoTotpAtom, checked)}
+                      />
+
+                      {flags.usePassword ? (
+                        <Checkbox
+                          label="Đặt mã OTP trước Password"
+                          description="Mặc định gửi Password + OTP; tích vào nếu hệ thống yêu cầu OTP + Password."
+                          checked={flags.otpFirst}
+                          onChange={(checked) => set(otpFirstAtom, checked)}
+                        />
+                      ) : null}
+
+                      {flags.autoTotp ? (
+                        <Stack gap="sm">
+                          <Separator />
+                          <Text size="xs" weight="medium">
+                            Nhập khóa TOTP từ ảnh QR công ty cấp
+                          </Text>
+                          <Row gap="xs" wrap>
+                            <Button
+                              size="xs"
+                              tone="accent"
+                              variant="outline"
+                              icon="copy"
+                              disabled={isBusy}
+                              onPress={() => importQr({ source: 'clipboard' })}
+                            >
+                              Dán QR từ Clipboard
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              icon="folder"
+                              disabled={isBusy}
+                              onPress={() => browseFile('image')}
+                            >
+                              Chọn ảnh QR...
+                            </Button>
+                          </Row>
+                          <Row gap="xs" align="center">
+                            <Box grow>
+                              <Input
+                                label="Đường dẫn file ảnh QR"
+                                labelHidden
+                                placeholder="Hoặc dán đường dẫn ảnh (.png, .jpg)"
+                                value={read(qrImagePathAtom)}
+                                onChange={(v) => set(qrImagePathAtom, v)}
+                              />
+                            </Box>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={isBusy || !read(qrImagePathAtom).trim()}
+                              onPress={() => importQr({ source: 'file', path: read(qrImagePathAtom) })}
+                            >
+                              Đọc file QR
+                            </Button>
+                          </Row>
+
+                          <Field
+                            label="TOTP Secret (Authenticator)"
+                            description="Dán khóa gốc Base32 (VD: JBSWY3DPEHPK3PXP) hoặc URI otpauth://totp/... — không phải mã 6 số đang nhảy."
+                            error={
+                              looksLikeOneTimeCode
+                                ? 'Bạn đang nhập mã 6–8 số tức thời (hết hạn sau 30s). Hãy dán khóa gốc Base32 / otpauth://... hoặc bỏ tích "Tự sinh OTP".'
+                                : undefined
+                            }
+                          >
+                            <Input
+                              label="TOTP Secret"
+                              labelHidden
+                              type={showSecrets ? 'text' : 'password'}
+                              invalid={looksLikeOneTimeCode}
+                              placeholder={
+                                editingId
+                                  ? 'Để trống nếu giữ nguyên khóa TOTP đã lưu'
+                                  : 'Base32 secret hoặc otpauth://totp/...'
+                              }
+                              value={read(totpSecretAtom)}
+                              onChange={(v) => set(totpSecretAtom, v)}
+                            />
+                          </Field>
+
+                          {totpDraft.length > 0 ? (
+                            <Row gap="xs" align="center" wrap>
+                              <Button size="xs" variant="outline" icon="zap" onPress={testFormTotp}>
+                                Thử sinh mã OTP
+                              </Button>
+                              {formOtpTest ? (
+                                <Text size="xs" tone="success" weight="semibold">
+                                  Mã hiện tại: <Code>{formOtpTest.code}</Code> (còn{' '}
+                                  {formOtpTest.remainingSec}s)
+                                </Text>
+                              ) : null}
+                            </Row>
+                          ) : null}
+
+                          <Collapsible
+                            title="Cấu hình TOTP nâng cao (mặc định SHA1 · 6 số · 30s)"
+                            defaultOpen={false}
+                          >
+                            <Stack gap="xs">
+                              <Field label="Thuật toán Hash">
+                                <Select
+                                  label="Thuật toán Hash"
+                                  labelHidden
+                                  value={read(totpAlgorithmAtom)}
+                                  options={[
+                                    { value: 'sha1', label: 'SHA-1 (chuẩn mặc định)' },
+                                    { value: 'sha256', label: 'SHA-256' },
+                                    { value: 'sha512', label: 'SHA-512' }
+                                  ]}
+                                  onChange={(v) => set(totpAlgorithmAtom, v as TotpAlgorithm)}
+                                />
+                              </Field>
+                              <Grid columns={2} gap="sm">
+                                <Field label="Số chữ số (6–8)">
+                                  <Input
+                                    label="Số chữ số"
+                                    labelHidden
+                                    value={read(totpDigitsAtom)}
+                                    onChange={(v) => set(totpDigitsAtom, v)}
+                                  />
+                                </Field>
+                                <Field label="Chu kỳ giây (30)">
+                                  <Input
+                                    label="Chu kỳ giây"
+                                    labelHidden
+                                    value={read(totpPeriodAtom)}
+                                    onChange={(v) => set(totpPeriodAtom, v)}
+                                  />
+                                </Field>
+                              </Grid>
+                            </Stack>
+                          </Collapsible>
+                        </Stack>
+                      ) : null}
+                    </Stack>
+                  </Box>
+                ) : null}
+
+                {flags.usePassword || (flags.useOtp && flags.autoTotp) ? (
+                  <Switch
+                    label="Hiện mật khẩu & khóa TOTP khi nhập"
+                    checked={showSecrets}
+                    onChange={(checked) => set(showSecretsAtom, checked)}
+                  />
+                ) : null}
+              </Stack>
+            </Box>
+
+            <Box padding="sm" border radius="md" background="muted">
+              <Stack gap="sm">
+                <Text size="xs" weight="semibold">
+                  3. Tự động đăng nhập lại (chống spam server)
+                </Text>
+                <Switch
+                  label="Tự động đăng nhập lại khi hết hạn / rớt mạng"
+                  checked={read(autoReconnectAtom)}
+                  onChange={(checked) => set(autoReconnectAtom, checked)}
+                />
+                {read(autoReconnectAtom) ? (
+                  <Stack gap="xs">
+                    <Grid minItemWidth="xs" gap="sm">
+                      <Field label="Thử lại mỗi đợt (lần)">
+                        <Input
+                          label="Thử lại tối đa"
+                          labelHidden
+                          value={read(maxRetriesAtom)}
+                          onChange={(v) => set(maxRetriesAtom, v)}
+                        />
+                      </Field>
+                      <Field label="Chờ mỗi lần (giây)">
+                        <Input
+                          label="Chờ mỗi lần"
+                          labelHidden
+                          value={read(retryDelayAtom)}
+                          onChange={(v) => set(retryDelayAtom, v)}
+                        />
+                      </Field>
+                      <Field label="Nghỉ giữa các đợt (giây)">
+                        <Input
+                          label="Nghỉ giữa các đợt"
+                          labelHidden
+                          value={read(cooldownDelayAtom)}
+                          onChange={(v) => set(cooldownDelayAtom, v)}
+                        />
+                      </Field>
+                    </Grid>
+                    <Text size="xs" muted>
+                      Thử tối đa {read(maxRetriesAtom) || '3'} lần (cách nhau{' '}
+                      {read(retryDelayAtom) || '10'}s), sau đó nghỉ{' '}
+                      {read(cooldownDelayAtom) || '120'}s rồi mới thử lại đợt mới để tránh bị server
+                      khóa. Nhập 0 ở ô nghỉ để dừng hẳn sau 1 đợt.
+                    </Text>
+                  </Stack>
+                ) : null}
+              </Stack>
+            </Box>
+
             <Row gap="xs">
-              <Button size="sm" tone="accent" disabled={isBusy} onPress={saveProfile}>
+              <Button size="sm" tone="accent" icon="check" disabled={isBusy} onPress={saveProfile}>
                 Lưu profile
               </Button>
               <Button size="sm" variant="ghost" onPress={closeForm}>
@@ -708,35 +832,145 @@ export default function Panel() {
             </Row>
           </Stack>
         </Card>
-      ) : null}
+      ) : (
+        <Tabs
+          label="Điều hướng VPN Auto"
+          value={read(activeTabAtom)}
+          onChange={(tab) => set(activeTabAtom, tab)}
+        >
+          <Tab value="profiles" label={`Profiles (${snap.profiles.length})`} icon="layers">
+            <Stack gap="sm">
+              <Row justify="between" align="center">
+                <Text size="xs" muted>
+                  Chọn một profile để kết nối nhanh hoặc chỉnh sửa cấu hình.
+                </Text>
+                <Button size="xs" icon="add" variant="outline" onPress={openCreateForm}>
+                  Thêm profile
+                </Button>
+              </Row>
 
-      <Separator />
+              {snap.profiles.length === 0 ? (
+                <EmptyState
+                  icon="globe"
+                  title="Chưa có profile VPN"
+                  description="Thêm file .ovpn, username và kiểu xác thực để tự động kết nối an toàn."
+                />
+              ) : null}
 
-      <Collapsible title={`Nhật ký (${snap.logs.length})`} defaultOpen={false}>
-        {snap.logs.length === 0 ? (
-          <Text size="xs" muted>
-            Chưa có nhật ký nào.
-          </Text>
-        ) : (
-          <Stack gap="xs">
-            {snap.logs.map((entry, idx) => (
-              <Text
-                key={`${entry.at}-${idx}`}
-                size="xs"
-                tone={
-                  entry.level === 'error'
-                    ? 'danger'
-                    : entry.level === 'warn'
-                      ? 'warning'
-                      : 'neutral'
+              {snap.profiles.map((p) => {
+                const isActive = snap.activeProfileId === p.id && isRunning
+                const badges = profileAuthBadges(p)
+                const flagsForProfile = {
+                  usePassword: p.usePassword ?? authModeToFlags(p.authMode).usePassword,
+                  useOtp: p.useOtp ?? authModeToFlags(p.authMode).useOtp,
+                  autoTotp: p.autoTotp ?? authModeToFlags(p.authMode).autoTotp,
+                  otpFirst: p.otpFirst ?? authModeToFlags(p.authMode).otpFirst
                 }
-              >
-                [{formatLogTime(entry.at)}] {entry.message}
-              </Text>
-            ))}
-          </Stack>
-        )}
-      </Collapsible>
+                const needsManualOtp = flagsForProfile.useOtp && !flagsForProfile.autoTotp
+                return (
+                  <Card key={p.id} title={p.name} description={`${p.username} · ${p.ovpnPath}`}>
+                    <Stack gap="xs">
+                      <Row gap="xs" wrap>
+                        <Badge tone={badges.passTone}>{badges.passLabel}</Badge>
+                        <Badge tone={badges.otpTone}>{badges.otpLabel}</Badge>
+                        <Badge tone={badges.retryTone}>{badges.retryLabel}</Badge>
+                      </Row>
+                      {needsManualOtp && !isActive ? (
+                        <Field label="Mã OTP 6 số hiện tại">
+                          <Input
+                            label="Mã OTP 6 số"
+                            labelHidden
+                            placeholder="Nhập mã 6 số (VD: 514617)"
+                            value={manualOtpMap[p.id] ?? ''}
+                            onChange={(v) =>
+                              set(manualOtpByProfileAtom, {
+                                ...read(manualOtpByProfileAtom),
+                                [p.id]: v
+                              })
+                            }
+                          />
+                        </Field>
+                      ) : null}
+                      <Row gap="xs" wrap>
+                        {isActive ? (
+                          <Button
+                            size="xs"
+                            tone="danger"
+                            variant="outline"
+                            icon="stop"
+                            disabled={isBusy}
+                            onPress={disconnectVpn}
+                          >
+                            Ngắt
+                          </Button>
+                        ) : (
+                          <Button
+                            size="xs"
+                            tone="accent"
+                            icon="play"
+                            disabled={isBusy || snap.binaryKind === 'missing'}
+                            onPress={() => connectProfile(p.id)}
+                          >
+                            Kết nối
+                          </Button>
+                        )}
+                        {flagsForProfile.useOtp && flagsForProfile.autoTotp && p.hasTotpSecret ? (
+                          <Button size="xs" variant="ghost" onPress={() => previewOtp(p)}>
+                            Xem OTP
+                          </Button>
+                        ) : null}
+                        <IconButton
+                          icon="edit"
+                          label="Sửa profile"
+                          size="xs"
+                          variant="ghost"
+                          onPress={() => openEditForm(p)}
+                        />
+                        <IconButton
+                          icon="delete"
+                          label="Xóa profile"
+                          size="xs"
+                          variant="ghost"
+                          tone="danger"
+                          onPress={() => deleteProfile(p.id)}
+                        />
+                      </Row>
+                    </Stack>
+                  </Card>
+                )
+              })}
+            </Stack>
+          </Tab>
+
+          <Tab value="logs" label={`Nhật ký (${snap.logs.length})`} icon="terminal">
+            <Box padding="sm" border radius="md" background="muted" maxHeight={320} scroll="y">
+              {snap.logs.length === 0 ? (
+                <Text size="xs" muted>
+                  Chưa có nhật ký nào.
+                </Text>
+              ) : (
+                <Stack gap="xs">
+                  {snap.logs.map((entry, idx) => (
+                    <Text
+                      key={`${entry.at}-${idx}`}
+                      size="xs"
+                      tone={
+                        entry.level === 'error'
+                          ? 'danger'
+                          : entry.level === 'warn'
+                            ? 'warning'
+                            : 'neutral'
+                      }
+                    >
+                      [{formatLogTime(entry.at)}] {entry.message}
+                    </Text>
+                  ))}
+                </Stack>
+              )}
+            </Box>
+          </Tab>
+        </Tabs>
+      )}
     </Stack>
   )
 }
