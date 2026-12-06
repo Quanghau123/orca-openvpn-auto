@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>VPN Auto</title><link rel="stylesheet" href="panel.css">
+</head>
+<body><main>
+<header class="card"><div class="row"><h1>VPN Auto</h1><span id="status" role="status">Đang tải…</span><button id="disconnect" data-action hidden>Ngắt / Hủy chờ</button></div><p id="connection" class="muted"></p><p id="last-error" role="status" class="error"></p></header>
+<section id="binary" class="card" hidden><h2>Chưa thấy OpenVPN CLI</h2><pre id="install"></pre><button id="redetect" data-action>Kiểm tra lại</button></section>
+<p id="error" role="alert" class="error"></p>
+<section class="row"><button id="new-profile" data-action>Thêm profile</button></section>
+<section id="form-card" class="card" hidden><h2 id="form-title">Thêm profile VPN mới</h2><p class="muted">Secret được lưu trong kho mã hóa của Orca. Để trống khi sửa để giữ secret đã lưu.</p>
+<form id="profile-form" autocomplete="off">
+<fieldset><legend>1. Thông tin kết nối</legend>
+<label>Tên hiển thị<input id="name" required maxlength="160"></label>
+<label>Đường dẫn file .ovpn<input id="ovpn-path" required></label><button id="pick-ovpn" type="button" data-action>Chọn file…</button>
+<label>Username<input id="username" required autocomplete="off"></label>
+</fieldset>
+<fieldset><legend>2. Chuỗi xác thực</legend><p>Kéo token lên hoặc xuống để đổi thứ tự. Có thể dùng các nút ↑ / ↓ bằng bàn phím.</p>
+<ol id="auth-order" aria-label="Thứ tự xác thực"></ol><p id="order-preview" role="status" aria-live="polite"></p>
+<div id="add-token-row" class="row"><button id="add-password" type="button" data-action>Thêm PASSWORD</button><button id="add-otp" type="button" data-action>Thêm TOTP</button></div>
+<section id="password-section"><label>Password tĩnh<input id="password" type="password" autocomplete="new-password"></label></section>
+<section id="otp-section"><label class="check"><input id="auto-totp" type="checkbox" checked>Tự sinh OTP từ khóa TOTP / QR</label><p class="muted">Tắt để nhập OTP thủ công mỗi lần kết nối. Không tự phát lại mã cũ.</p>
+<section id="totp-section"><label>TOTP Secret<input id="totp-secret" type="password" autocomplete="new-password"></label><p class="muted">Khóa Base32 hoặc otpauth://, không phải mã OTP 6–8 số.</p>
+<div class="row"><button id="qr-clipboard" type="button" data-action>Đọc QR từ clipboard</button><button id="pick-image" type="button" data-action>Chọn ảnh QR…</button></div>
+<label>Đường dẫn ảnh QR<input id="qr-path"></label><button id="qr-import" type="button" data-action>Đọc ảnh QR</button><p id="qr-note" role="status"></p>
+<details><summary>Cấu hình TOTP nâng cao</summary><label>Thuật toán Hash<select id="algorithm"><option value="sha1">SHA-1</option><option value="sha256">SHA-256</option><option value="sha512">SHA-512</option></select></label><label>Số chữ số<input id="digits" type="number" min="6" max="8" value="6" required></label><label>Chu kỳ giây<input id="period" type="number" min="10" max="120" value="30" required></label></details>
+<button id="test-totp" type="button" data-action>Thử sinh mã OTP</button></section></section>
+<label class="check"><input id="show-secrets" type="checkbox">Hiện mật khẩu &amp; khóa mới nhập</label>
+</fieldset>
+<fieldset><legend>3. Tự động đăng nhập lại</legend><label class="check"><input id="auto-reconnect" type="checkbox">Tự động đăng nhập lại khi hết hạn / rớt mạng</label><p class="muted">Mặc định tắt cho profile mới. Khi tắt, phiên đã kết nối cần bạn bấm Kết nối lại. OTP thủ công luôn cần mã mới.</p>
+<div id="retry-controls" hidden><label>Số lần mỗi đợt<input id="retries" type="number" min="1" max="20" value="3" required></label><label>Chờ mỗi lần (giây)<input id="retry-delay" type="number" min="2" max="300" value="10" required></label><label>Nghỉ giữa các đợt (giây)<input id="cooldown" type="number" min="0" max="3600" value="120" required></label></div></fieldset>
+<div class="row"><button id="save-profile" type="submit" data-action>Lưu profile</button><button id="cancel-form" type="button">Hủy</button></div>
+</form></section>
+<section id="picker-pending" class="card" hidden><p>Hộp chọn file đang mở. Kiểm tra cửa sổ Windows nếu chưa thấy.</p><button id="cancel-picker">Hủy chọn file</button></section><p id="picker-error" role="alert" class="error"></p>
+<section id="otp-preview-card" class="card" hidden><span id="otp-preview" aria-live="polite"></span><button id="hide-otp" type="button">Ẩn OTP</button></section>
+<section aria-label="Profiles" id="profiles"></section>
+<details><summary>Nhật ký (<span id="log-count">0</span>)</summary><section id="logs" aria-label="Nhật ký"></section></details>
+</main><script type="module" src="html-panel.js"></script></body></html>

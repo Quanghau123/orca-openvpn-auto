@@ -37,6 +37,8 @@ test('shows missing binary warning and creates a new VPN profile via file picker
     requests: {
       'vpn.getSnapshot': () => state,
       'vpn.pickFile': ({ kind }) => ({
+        version: 1,
+        status: 'selected',
         path: kind === 'ovpn' ? 'C:\\picked\\cty.ovpn' : 'C:\\picked\\qr.png'
       }),
       'vpn.saveProfile': (input) => {
@@ -60,9 +62,9 @@ test('shows missing binary warning and creates a new VPN profile via file picker
               totpAlgorithm: input.totpAlgorithm ?? 'sha1',
               totpDigits: input.totpDigits ?? 6,
               totpPeriod: input.totpPeriod ?? 30,
-              autoReconnect: input.autoReconnect,
-              maxRetries: input.maxRetries,
-              retryDelaySec: input.retryDelaySec,
+              autoReconnect: input.autoReconnect ?? false,
+              maxRetries: input.maxRetries ?? 3,
+              retryDelaySec: input.retryDelaySec ?? 10,
               cooldownDelaySec: input.cooldownDelaySec ?? 120,
               hasPassword: Boolean(input.password),
               hasTotpSecret: Boolean(input.totpSecret)
@@ -99,5 +101,60 @@ test('shows missing binary warning and creates a new VPN profile via file picker
   assert.notEqual(view.find({ text: 'Có TOTP' }), null, JSON.stringify(view.tree()))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('shows a sanitized picker failure next to the file button and resets busy', async () => {
+  const host = mockHost({ requests: {
+    'vpn.getSnapshot': () => baseSnapshot(),
+    'vpn.pickFile': () => ({ version: 1, status: 'error', path: null, code: 'picker_unavailable' })
+  } })
+  const view = await mount(panel, { host })
+  await view.press({ text: 'Thêm profile' })
+  await view.press({ text: 'Chọn file...' })
+  assert.equal(view.findAll({ text: /Không tìm thấy Windows PowerShell/ }).length, 2)
+  assert.equal(view.find({ text: 'Chọn file...' })?.disabled, false)
+  await view.unmount()
+})
+
+test('requests the full picker deadline, supports cancel and ignores a late selected file', async () => {
+  let finish: ((value: { version: 1; status: 'selected'; path: string }) => void) | undefined
+  const host = mockHost({ requests: {
+    'vpn.getSnapshot': () => baseSnapshot(),
+    'vpn.pickFile': () => new Promise((resolve) => { finish = resolve })
+  } })
+  const view = await mount(panel, { host })
+  await view.press({ text: 'Thêm profile' })
+  const picking = view.press({ text: 'Chọn file...' })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(view.find({ text: 'Chọn file...' })?.disabled, true)
+  const request = host.callsOf('plugin.request').find((call) => (call as { name?: string }).name === 'vpn.pickFile') as { timeoutMs?: number } | undefined
+  assert.equal(request?.timeoutMs, 120_000)
+  const cancelling = view.press({ text: 'Hủy chọn file' })
+  finish?.({ version: 1, status: 'selected', path: 'C:\\synthetic\\late.ovpn' })
+  await Promise.all([picking, cancelling])
+  assert.equal(view.valueOf({ label: 'Đường dẫn file .ovpn' }), '')
+  assert.equal(view.find({ text: 'Chọn file...' })?.disabled, false)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('native cancel is quiet and an unexpected request error never exposes raw command text', async () => {
+  let mode = 'cancel'
+  const host = mockHost({ requests: {
+    'vpn.getSnapshot': () => baseSnapshot(),
+    'vpn.pickFile': () => {
+      if (mode === 'cancel') return { version: 1, status: 'cancelled', path: null }
+      throw Object.assign(new Error('EncodedCommand PRIVATE_SYNTHETIC'), { code: 'timeout' })
+    }
+  } })
+  const view = await mount(panel, { host })
+  await view.press({ text: 'Thêm profile' })
+  await view.press({ text: 'Chọn file...' })
+  assert.equal(view.find({ text: /Hộp chọn file trả kết quả/ }), null)
+  mode = 'timeout'
+  await view.press({ text: 'Chọn file...' })
+  assert.equal(view.findAll({ text: /Đã hết thời gian chọn file/ }).length, 2)
+  assert.equal(JSON.stringify(view.tree()).includes('PRIVATE_SYNTHETIC'), false)
   await view.unmount()
 })

@@ -1,16 +1,73 @@
-import { createServer } from 'node:net'
+import { createServer, type Socket } from 'node:net'
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, dirname, resolve } from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
   connectManagementSocket,
   createManagementCommander,
   parseInteractiveServiceResponse,
-  quoteWindowsArg
+  quoteWindowsArg,
+  startOpenVpnSession
 } from './openvpn'
 
 test('parses OpenVPN Interactive Service success response with PID', () => {
   const res = parseInteractiveServiceResponse('0x00000000\n0x000010f8\nProcess ID\0')
   assert.equal(res.code, 0)
   assert.equal(res.pid, 0x10f8)
+})
+
+test('synthetic management TCP sends ordinary Auth, redacts token, rejects challenge without credentials', async () => {
+  const dir = mkdtempSync(join(tmpdir(),'vpn-auth-test-'))
+  const dummy = join(dir,'dummy.ovpn');writeFileSync(dummy,'synthetic test only')
+  try {
+    for (const prompt of [">PASSWORD:Need 'Auth' username/password", ">PASSWORD:Need 'Private Key' password", ">PASSWORD:Need 'Auth' username/password SC:1,otp", '>CHALLENGE:SYNTHETIC_CHALLENGE']) {
+      let socket: Socket | undefined
+      let connected!: () => void
+      const accepted = new Promise<void>(resolve=>{connected=resolve})
+      const commands: string[] = [], logs: string[] = []
+      let credentials = 0, kills = 0
+      const server = createServer(peer=>{
+        socket=peer;peer.on('error',()=>undefined)
+        let buffer=''
+        peer.on('data', chunk=>{
+          buffer+=chunk.toString()
+          const lines=buffer.split('\n');buffer=lines.pop() ?? ''
+          for (const line of lines) {
+            commands.push(line)
+            if (line === 'signal SIGTERM') peer.destroy()
+            else peer.write('SUCCESS: accepted\r\n')
+          }
+        })
+        connected()
+      })
+      const session = await startOpenVpnSession('never-executed',dummy,{
+        getCredentials:async()=>{credentials++;return {username:'demo',passwordWithOtp:'123456PASS'}},
+        onConnected:()=>undefined,onAuthFailed:()=>undefined,onLog:(_l,message)=>logs.push(message),onClosed:reason=>logs.push(reason)
+      },async port=>{
+        await new Promise<void>(resolve=>server.listen(port,'127.0.0.1',resolve))
+        return {kind:'direct',onExit:()=>undefined,forceKill:()=>{kills++;socket?.destroy()},lastError:()=>null}
+      })
+      try {
+        await accepted
+        socket!.write(`>PASSWORD:Auth-Token:SYNTHETIC_TOKEN\r\n${prompt}\r\n`)
+        const deadline=Date.now()+2000
+        while (!kills && !commands.some(c=>c.startsWith('password ')) && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,10))
+        if (prompt === ">PASSWORD:Need 'Auth' username/password") {
+          assert.equal(credentials,1)
+          assert.equal(commands.includes('password "Auth" "123456PASS"'),true)
+        } else {assert.equal(credentials,0);assert.equal(kills,1);assert.equal(commands.some(c=>c.startsWith('password ')),false)}
+        assert.equal(logs.join(' ').includes('SYNTHETIC_TOKEN'),false)
+        assert.equal(logs.join(' ').includes('SYNTHETIC_CHALLENGE'),false)
+      } finally {
+        const closing=session.disconnect();socket?.destroy();await closing
+        await new Promise<void>(resolve=>server.close(()=>resolve()))
+      }
+    }
+  } finally {
+    assert.equal(dirname(resolve(dir)),resolve(tmpdir()))
+    rmSync(dir,{recursive:true})
+  }
 })
 
 test('parses OpenVPN Interactive Service error response', () => {

@@ -1,0 +1,45 @@
+{
+  "at": "2026-12-04T05:26:59.948Z",
+  "windows": true,
+  "evidence": [
+    {
+      "mode": "select",
+      "status": "selected",
+      "unicodeMatched": true,
+      "visible": true,
+      "rect": "2880,500,3840,1040",
+      "childExited": true,
+      "missingPath": true,
+      "electronEnv": true
+    },
+    {
+      "mode": "cancel",
+      "status": "cancelled",
+      "visible": true,
+      "rect": "2880,500,3840,1040",
+      "childExited": true,
+      "missingPath": true,
+      "electronEnv": true
+    },
+    {
+      "mode": "abort",
+      "status": "error",
+      "code": "picker_aborted",
+      "visible": true,
+      "rect": "aborted-before-finally-output",
+      "childExited": true,
+      "missingPath": true,
+      "electronEnv": true
+    },
+    {
+      "mode": "timeout",
+      "code": "picker_timeout",
+      "childExited": true
+    },
+    {
+      "mode": "nonterminating-init-error",
+      "code": "picker_init_failed",
+      "childExited": true
+    }
+  ]
+}

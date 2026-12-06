@@ -1,0 +1,45 @@
+{
+  "livePanel": {
+    "mode": "live-panel-click-cancel",
+    "ok": true,
+    "settled": true,
+    "errors": [],
+    "pendingRequests": 0,
+    "actions": [
+      {
+        "ok": true
+      },
+      {
+        "ok": true
+      }
+    ],
+    "restored": true,
+    "native": {
+      "visible": true,
+      "pid": 44788,
+      "rect": "2880,500,3840,1040",
+      "sent": true,
+      "selectedInputMatched": false
+    }
+  },
+  "liveWorker": {
+    "mode": "live-worker-request-cancel",
+    "ok": true,
+    "result": {
+      "pluginKey": "local.openvpn-auto",
+      "name": "vpn.pickFile",
+      "result": {
+        "version": 1,
+        "status": "cancelled",
+        "path": null
+      }
+    },
+    "native": {
+      "visible": true,
+      "pid": 28272,
+      "rect": "2880,500,3840,1040",
+      "sent": true,
+      "selectedInputMatched": false
+    }
+  }
+}

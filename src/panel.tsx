@@ -1,3 +1,5 @@
+// Inactive components reference retained for picker regression comparison during HTML migration.
+// The manifest registers panel/index.html; current UI behavior lives in html-panel.ts.
 import {
   atom,
   Badge,
@@ -33,6 +35,9 @@ import {
   authModeToFlags,
   describeAuthFlags,
   flagsToAuthMode,
+  describePickerError,
+  PICKER_REQUEST_TIMEOUT_MS,
+  type FilePickerKind,
   type AuthFlags,
   type OtpPreview,
   type TotpAlgorithm,
@@ -67,6 +72,9 @@ const qrImagePathAtom = atom('')
 const showSecretsAtom = atom(false)
 const manualOtpByProfileAtom = atom<Record<string, string>>({})
 const actionBusyAtom = atom(false)
+const pickerKindAtom = atom<FilePickerKind | null>(null)
+const pickerErrorAtom = atom<{ kind: FilePickerKind; message: string } | null>(null)
+let pickerRequest: AbortController | null = null
 const otpPreviewAtom = atom<{ profileName: string; data: OtpPreview } | null>(null)
 
 function readFormAuthFlags(): AuthFlags {
@@ -103,6 +111,7 @@ function stateBadge(
 }
 
 function openCreateForm(): void {
+  set(pickerErrorAtom, null)
   set(editingIdAtom, null)
   set(nameAtom, '')
   set(ovpnPathAtom, '')
@@ -123,6 +132,7 @@ function openCreateForm(): void {
 }
 
 function openEditForm(profile: VpnProfileSummary): void {
+  set(pickerErrorAtom, null)
   const fallbackFlags = authModeToFlags(profile.authMode)
   set(editingIdAtom, profile.id)
   set(nameAtom, profile.name)
@@ -144,6 +154,7 @@ function openEditForm(profile: VpnProfileSummary): void {
 }
 
 function closeForm(): void {
+  pickerRequest?.abort()
   set(formOpenAtom, false)
   set(editingIdAtom, null)
   set(passwordAtom, '')
@@ -157,21 +168,43 @@ async function browseFile(kind: 'ovpn' | 'image'): Promise<void> {
   if (read(actionBusyAtom)) return
   set(actionBusyAtom, true)
   set(formErrorAtom, null)
+  set(pickerErrorAtom, null)
+  set(pickerKindAtom, kind)
+  const controller = new AbortController()
+  pickerRequest = controller
   try {
-    const res = await plugin.request('vpn.pickFile', { kind })
-    if (!res.path) return
+    const res = await plugin.request('vpn.pickFile', { kind }, { timeoutMs: PICKER_REQUEST_TIMEOUT_MS, signal: controller.signal })
+    if (controller.signal.aborted || pickerRequest !== controller) return
+    if (res.status === 'error') {
+      if (res.code === 'picker_aborted') return
+      const message = describePickerError(res.code)
+      set(formErrorAtom, message)
+      set(pickerErrorAtom, { kind, message })
+      return
+    }
+    if (res.status !== 'selected') return
     if (kind === 'ovpn') {
       set(ovpnPathAtom, res.path)
     } else {
       set(qrImagePathAtom, res.path)
+      pickerRequest = null
+      set(pickerKindAtom, null)
       set(actionBusyAtom, false)
       await importQr({ source: 'file', path: res.path })
       return
     }
   } catch (err) {
-    set(formErrorAtom, err instanceof Error ? err.message : String(err))
+    if (controller.signal.aborted) return
+    const code = (err as { code?: string } | null)?.code
+    const message = describePickerError(code === 'timeout' ? 'picker_timeout' : 'picker_process_failed')
+    set(formErrorAtom, message)
+    set(pickerErrorAtom, { kind, message })
   } finally {
-    set(actionBusyAtom, false)
+    if (pickerRequest === controller) {
+      pickerRequest = null
+      set(pickerKindAtom, null)
+      set(actionBusyAtom, false)
+    }
   }
 }
 
@@ -363,6 +396,8 @@ function profileAuthBadges(p: VpnProfileSummary): {
 }
 
 export function setup(ctx: PanelContext): void {
+  pickerRequest = null
+  ctx.signal.addEventListener('abort', () => pickerRequest?.abort(), { once: true })
   ctx.subscriptions.push(plugin.on('vpn.snapshot', (next) => set(snapshotAtom, next)))
   void plugin.request('vpn.getSnapshot').then((next) => set(snapshotAtom, next))
 }
@@ -382,6 +417,8 @@ export default function Panel() {
 
   const badge = stateBadge(snap.state, snap.cooldownUntil)
   const isBusy = read(actionBusyAtom)
+  const pickerKind = read(pickerKindAtom)
+  const pickerError = read(pickerErrorAtom)
   const isFormOpen = read(formOpenAtom)
   const editingId = read(editingIdAtom)
   const formError = read(formErrorAtom)
@@ -552,6 +589,13 @@ export default function Panel() {
                       Chọn file...
                     </Button>
                   </Row>
+                  {pickerKind === 'ovpn' ? (
+                    <Row gap="xs" wrap>
+                      <Text size="xs" muted>Hộp chọn file đang mở; kiểm tra cửa sổ Windows nếu chưa thấy.</Text>
+                      <Button size="xs" variant="ghost" onPress={() => pickerRequest?.abort()}>Hủy chọn file</Button>
+                    </Row>
+                  ) : null}
+                  {pickerError?.kind === 'ovpn' ? <Text size="xs" tone="danger">{pickerError.message}</Text> : null}
                 </Field>
                 <Field label="Username" required>
                   <Input
@@ -642,6 +686,13 @@ export default function Panel() {
                               Chọn ảnh QR...
                             </Button>
                           </Row>
+                          {pickerKind === 'image' ? (
+                            <Row gap="xs" wrap>
+                              <Text size="xs" muted>Hộp chọn ảnh đang mở.</Text>
+                              <Button size="xs" variant="ghost" onPress={() => pickerRequest?.abort()}>Hủy chọn file</Button>
+                            </Row>
+                          ) : null}
+                          {pickerError?.kind === 'image' ? <Text size="xs" tone="danger">{pickerError.message}</Text> : null}
                           <Row gap="xs" align="center">
                             <Box grow>
                               <Input

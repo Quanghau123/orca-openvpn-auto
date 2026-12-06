@@ -4,6 +4,54 @@ import { createWorker } from './worker'
 
 const RFC_SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
 
+test('returns a sanitized typed picker error instead of raw command details', async () => {
+  const worker = await mountWorker({ default: createWorker({
+    detectBinary: () => ({ path: null, kind: 'missing' }),
+    pickFile: async () => { throw Object.assign(new Error('EncodedCommand PRIVATE_SYNTHETIC'), { code: 'ENOENT' }) }
+  }) }, { host: mockHost() })
+  try {
+    const result = await worker.request('vpn.pickFile', { kind: 'ovpn' })
+    assert.deepEqual(result, { version: 1, status: 'error', path: null, code: 'picker_unavailable' })
+  } finally { await worker.deactivate() }
+})
+
+test('allows only one active picker and releases it after completion', async () => {
+  let calls = 0
+  let finish: (() => void) | undefined
+  const worker = await mountWorker({ default: createWorker({
+    detectBinary: () => ({ path: null, kind: 'missing' }),
+    pickFile: () => { calls += 1; return new Promise((resolve) => { finish = () => resolve(null) }) }
+  }) }, { host: mockHost() })
+  const first = worker.request('vpn.pickFile', { kind: 'ovpn' })
+  await new Promise((resolve) => setImmediate(resolve))
+  const second = worker.request('vpn.pickFile', { kind: 'image' })
+  const result = await Promise.race([second, new Promise((resolve) => setTimeout(() => resolve('not-rejected'), 25))])
+  finish?.()
+  if (calls === 1) await first
+  else void first.catch(() => undefined)
+  await worker.deactivate()
+  assert.equal(calls, 1)
+  assert.deepEqual(result, { version: 1, status: 'error', path: null, code: 'picker_busy' })
+})
+
+test('worker cleanup aborts the active picker and reports no selected path', async () => {
+  let observed: AbortSignal | undefined
+  const activate = createWorker({
+    detectBinary: () => ({ path: null, kind: 'missing' }),
+    pickFile: (_kind, signal) => new Promise((resolve) => {
+      observed = signal
+      signal?.addEventListener('abort', () => resolve('C:\\synthetic\\late.ovpn'), { once: true })
+    })
+  })
+  const worker = await mountWorker({ default: activate, deactivate: activate.cleanup }, { host: mockHost() })
+  const pending = worker.request('vpn.pickFile', { kind: 'ovpn' })
+  await new Promise((resolve) => setImmediate(resolve))
+  activate.cleanup()
+  assert.equal(observed?.aborted, true)
+  assert.deepEqual(await pending, { version: 1, status: 'error', path: null, code: 'picker_aborted' })
+  await worker.deactivate()
+})
+
 test('saves secrets safely, concatenates password+TOTP, and auto-reconnects on drop', async () => {
   const capturedCallbacks: OpenVpnSessionCallbacks[] = []
   let disconnectedCalls = 0

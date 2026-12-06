@@ -1,5 +1,32 @@
 export {}
 
+export type FilePickerKind = 'ovpn' | 'image'
+export type FilePickerErrorCode =
+  | 'picker_unavailable' | 'picker_permission_denied' | 'picker_init_failed'
+  | 'picker_process_failed' | 'picker_invalid_response' | 'picker_timeout'
+  | 'picker_aborted' | 'picker_busy'
+
+export type FilePickerResult =
+  | { version: 1; status: 'selected'; path: string }
+  | { version: 1; status: 'cancelled'; path: null }
+  | { version: 1; status: 'error'; path: null; code: FilePickerErrorCode }
+
+export const PICKER_REQUEST_TIMEOUT_MS = 120_000
+
+export function describePickerError(code: FilePickerErrorCode): string {
+  const messages: Record<FilePickerErrorCode, string> = {
+    picker_unavailable: 'Không tìm thấy Windows PowerShell. Hãy kiểm tra thành phần Windows PowerShell hoặc dán đường dẫn file.',
+    picker_permission_denied: 'Windows không cho phép mở hộp chọn file. Hãy kiểm tra quyền hoặc chính sách với quản trị viên.',
+    picker_init_failed: 'Không khởi tạo được hộp chọn file Windows. Hãy kiểm tra Windows PowerShell và WinForms.',
+    picker_process_failed: 'Hộp chọn file không chạy thành công. Bạn có thể thử lại hoặc dán đường dẫn file.',
+    picker_invalid_response: 'Hộp chọn file trả kết quả không hợp lệ. Hãy thử lại hoặc dán đường dẫn file.',
+    picker_timeout: 'Đã hết thời gian chọn file. Hộp thoại đã được đóng; hãy thử lại.',
+    picker_aborted: 'Đã hủy chọn file.',
+    picker_busy: 'Một hộp chọn file đang mở. Hãy hoàn tất hoặc hủy hộp thoại đó.'
+  }
+  return messages[code]
+}
+
 export type VpnStatusState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error'
 export type AuthCombineMode =
   | 'pass_then_otp'
@@ -10,6 +37,24 @@ export type AuthCombineMode =
   | 'prompt_otp_only'
   | 'none'
 export type TotpAlgorithm = 'sha1' | 'sha256' | 'sha512'
+export type AuthToken = 'password' | 'otp'
+
+export function validateAuthOrder(value: unknown): AuthToken[] {
+  if (!Array.isArray(value) || value.length > 2 || value.some(v => v !== 'password' && v !== 'otp') || new Set(value).size !== value.length) {
+    throw Object.assign(new Error('Chuỗi xác thực chỉ gồm PASSWORD và TOTP, mỗi token tối đa một lần.'), { code: 'invalid_params' })
+  }
+  return [...value] as AuthToken[]
+}
+
+export function authOrderFromFlags(flags: AuthFlags): AuthToken[] {
+  const order: AuthToken[] = flags.otpFirst ? ['otp', 'password'] : ['password', 'otp']
+  return order.filter(t => t === 'password' ? flags.usePassword : flags.useOtp)
+}
+
+export function flagsFromAuthOrder(order: AuthToken[], autoTotp: boolean): AuthFlags {
+  validateAuthOrder(order)
+  return { usePassword: order.includes('password'), useOtp: order.includes('otp'), autoTotp, otpFirst: order[0] === 'otp' }
+}
 
 export interface AuthFlags {
   usePassword: boolean
@@ -56,6 +101,7 @@ export function describeAuthFlags(flags: AuthFlags): string {
 }
 
 export interface VpnProfileSummary {
+  authOrder?: AuthToken[]
   id: string
   name: string
   ovpnPath: string
@@ -77,6 +123,7 @@ export interface VpnProfileSummary {
 }
 
 export interface SaveProfileInput {
+  authOrder?: AuthToken[]
   id?: string
   name: string
   ovpnPath: string
@@ -91,9 +138,9 @@ export interface SaveProfileInput {
   totpAlgorithm?: TotpAlgorithm
   totpDigits?: number
   totpPeriod?: number
-  autoReconnect: boolean
-  maxRetries: number
-  retryDelaySec: number
+  autoReconnect?: boolean
+  maxRetries?: number
+  retryDelaySec?: number
   cooldownDelaySec?: number
 }
 
@@ -170,7 +217,7 @@ declare module 'orca' {
     }
     'vpn.pickFile': {
       input: { kind: 'ovpn' | 'image' }
-      output: { path: string | null }
+      output: FilePickerResult
     }
     'vpn.redetectBinary': { output: VpnSnapshot }
   }

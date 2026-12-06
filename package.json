@@ -1,0 +1,16 @@
+{
+  "name": "orca-openvpn-auto",
+  "version": "0.1.4",
+  "private": true,
+  "scripts": {
+    "build:panel": "node scripts/build-panel.mjs",
+    "test:ui": "node scripts/build-panel.mjs --check && node scripts/test-panel.mjs",
+    "typecheck": "tsc --noEmit --pretty false",
+    "test": "orca plugin test . --json"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "playwright": "1.65.2",
+    "typescript": "5.9.3"
+  }
+}

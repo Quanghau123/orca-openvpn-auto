@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "openvpn-auto",
   "name": "VPN Auto",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Kết nối OpenVPN gọn nhẹ với trình đọc QR & TOTP tự động (pass + OTP) và tự đăng nhập lại khi hết hạn.",
   "author": {
     "name": "Quanghau123",
@@ -22,8 +22,7 @@
         "id": "openvpn-auto",
         "title": "VPN Auto",
         "icon": "globe",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "panel/index.html"
       }
     ],
     "commands": [

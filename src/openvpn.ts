@@ -32,6 +32,7 @@ export interface OpenVpnCredentials {
 }
 
 export interface OpenVpnSessionCallbacks {
+  onReconnecting?: () => void
   getCredentials: () => Promise<OpenVpnCredentials>
   onConnected: (vpnIp: string | null) => void
   onAuthFailed: () => void
@@ -85,6 +86,17 @@ export function detectOpenVpnBinary(): OpenVpnBinaryInfo {
 
 export function escapeManagementValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '')
+}
+
+export function isSupportedAuthPrompt(line: string): boolean {
+  return line === ">PASSWORD:Need 'Auth' username/password"
+}
+
+export function sanitizeOpenVpnLog(message: string): string {
+  if (/auth[-_ ]?token|password|passwd|secret|>PASSWORD|>CHALLENGE|>NEED-OK|MANAGEMENT: CMD|PUSH_REPLY/i.test(message)) {
+    return 'OpenVPN: đã ẩn nội dung xác thực hoặc thông báo nhạy cảm.'
+  }
+  return message
 }
 
 export function quoteWindowsArg(value: string): string {
@@ -423,11 +435,17 @@ export function createManagementCommander(
   }
 }
 
-export const startOpenVpnSession: OpenVpnStarter = async (
+export const startOpenVpnSession = async (
   binaryPath: string,
   ovpnPath: string,
-  callbacks: OpenVpnSessionCallbacks
+  callbacks: OpenVpnSessionCallbacks,
+  launchForTest?: (port: number) => Promise<LaunchHandle>
 ): Promise<OpenVpnSession> => {
+  const originalCallbacks = callbacks
+  callbacks = { ...originalCallbacks,
+    onLog: (level, message) => originalCallbacks.onLog(level, sanitizeOpenVpnLog(message)),
+    onClosed: (reason, intentional) => originalCallbacks.onClosed(sanitizeOpenVpnLog(reason), intentional)
+  }
   if (!existsSync(ovpnPath)) {
     throw new Error(`Không tìm thấy file cấu hình .ovpn: ${ovpnPath}`)
   }
@@ -442,7 +460,7 @@ export const startOpenVpnSession: OpenVpnStarter = async (
   let lastMgmtError: string | null = null
   const closeWaiters: Array<() => void> = []
 
-  const handle =
+  const handle = launchForTest ? await launchForTest(port) :
     (await tryLaunchViaInteractiveService(ovpnPath, port, callbacks.onLog)) ??
     launchDirectProcess(binaryPath, ovpnPath, port, callbacks.onLog)
 
@@ -493,6 +511,13 @@ export const startOpenVpnSession: OpenVpnStarter = async (
     commander.enqueue('hold release')
   }
 
+  const rejectUnsupportedPrompt = () => {
+    lastMgmtError = 'OpenVPN yêu cầu kiểu xác thực chưa hỗ trợ. Phiên đã dừng; cần cấu hình tương thích.'
+    commander.clearAndSend('signal SIGTERM')
+    handle.forceKill()
+    finish(lastMgmtError)
+  }
+
   mgmtSocket.on('data', (chunk: Buffer) => {
     buffer += chunk.toString('utf8')
     const lines = buffer.split(/\r?\n/)
@@ -510,23 +535,28 @@ export const startOpenVpnSession: OpenVpnStarter = async (
       }
 
       if (line.startsWith('>PASSWORD:Need')) {
+        if (!isSupportedAuthPrompt(line)) {
+          rejectUnsupportedPrompt()
+          return
+        }
         if (authBusy) continue
         authBusy = true
         void callbacks
           .getCredentials()
           .then((creds) => {
-            if (!mgmtSocket || mgmtSocket.destroyed) return
+            if (intentional || closedNotified || !mgmtSocket || mgmtSocket.destroyed) return
             commander.enqueue(`username "Auth" "${escapeManagementValue(creds.username)}"`)
             commander.enqueue(
               `password "Auth" "${escapeManagementValue(creds.passwordWithOtp)}"`,
               () => callbacks.onLog('info', 'Đã tự động gửi username + password + TOTP tới OpenVPN.')
             )
           })
-          .catch((err) => {
-            callbacks.onLog(
-              'error',
-              `Lỗi tạo thông tin đăng nhập TOTP: ${err instanceof Error ? err.message : String(err)}`
-            )
+          .catch(() => {
+            lastMgmtError = 'Không cấp thông tin xác thực. Hãy đăng nhập lại thủ công.'
+            callbacks.onLog('warn', lastMgmtError)
+            commander.clearAndSend('signal SIGTERM')
+            handle.forceKill()
+            finish(lastMgmtError)
           })
           .finally(() => {
             authBusy = false
@@ -535,13 +565,19 @@ export const startOpenVpnSession: OpenVpnStarter = async (
       }
 
       if (line.startsWith('>PASSWORD:Verification Failed')) {
+        if (line.includes('CRV1:')) { rejectUnsupportedPrompt(); return }
         lastMgmtError = 'Xác thực VPN bị từ chối (AUTH_FAILED).'
         callbacks.onAuthFailed()
         continue
       }
 
-      if (line.startsWith('>PASSWORD:') || line.startsWith('>CHALLENGE:') || line.startsWith('>NEED-OK:') || line.startsWith('>FATAL:')) {
-        callbacks.onLog('warn', `OpenVPN management prompt: ${line}`)
+      if (line.startsWith('>CHALLENGE:') || line.startsWith('>NEED-OK:')) {
+        rejectUnsupportedPrompt()
+        return
+      }
+
+      if (line.startsWith('>PASSWORD:') || line.startsWith('>FATAL:')) {
+        callbacks.onLog('warn', 'OpenVPN gửi thông báo xác thực; nội dung đã được ẩn.')
         continue
       }
 
@@ -595,9 +631,10 @@ export const startOpenVpnSession: OpenVpnStarter = async (
         if (stateName === 'CONNECTED' && desc === 'SUCCESS') {
           callbacks.onConnected(vpnIp)
         } else if (stateName === 'RECONNECTING') {
-          callbacks.onLog('warn', `OpenVPN đang tự kết nối lại (${desc || 'network'}).`)
+          callbacks.onReconnecting?.()
+          callbacks.onLog('warn', 'OpenVPN đang yêu cầu kết nối lại.')
         } else if (stateName === 'EXITING') {
-          callbacks.onLog('info', `OpenVPN thoát phiên (${desc || 'exiting'}).`)
+          callbacks.onLog('info', 'OpenVPN thoát phiên.')
         } else if (stateName === 'AUTH' || stateName === 'GET_CONFIG' || stateName === 'ASSIGN_IP' || stateName === 'ADD_ROUTES') {
           callbacks.onLog('info', `Trạng thái OpenVPN: ${stateName}`)
         }
