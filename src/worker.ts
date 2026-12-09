@@ -103,7 +103,7 @@ function pickSystemFile(
   platform: NodeJS.Platform = process.platform
 ): Promise<string | null> {
   if (platform === 'darwin') {
-    const prompt = kind === 'ovpn' ? 'Chọn file cấu hình .ovpn' : 'Chọn ảnh chứa mã QR TOTP'
+    const prompt = kind === 'ovpn' ? 'Chọn file cấu hình .ovpn (v3)' : 'Chọn ảnh chứa mã QR TOTP'
     const script = `POSIX path of (choose file with prompt "${prompt}")`
     return new Promise((resolve) => {
       execFile('osascript', ['-e', script], { timeout: 120_000, encoding: 'utf8' }, (err, stdout) => {

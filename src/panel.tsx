@@ -565,16 +565,16 @@ export default function Panel() {
                   />
                 </Field>
                 <Field
-                  label="Đường dẫn file .ovpn"
+                  label="Đường dẫn file .ovpn (v3)"
                   required
-                  description="Bấm Chọn file... để duyệt trực tiếp từ máy hoặc dán đường dẫn."
+                  description="Tải và nhập file cấu hình OpenVPN v3 (.ovpn) từ vpnportal. Bấm Chọn file... để duyệt trực tiếp từ máy hoặc dán đường dẫn."
                 >
                   <Row gap="xs" align="center">
                     <Box grow>
                       <Input
-                        label="Đường dẫn file .ovpn"
+                        label="Đường dẫn file .ovpn (v3)"
                         labelHidden
-                        placeholder="C:\\Users\\...\\company.ovpn"
+                        placeholder="C:\\Users\\...\\company-v3.ovpn"
                         value={read(ovpnPathAtom)}
                         onChange={(v) => set(ovpnPathAtom, v)}
                       />

@@ -60,6 +60,7 @@ test('uses absolute exe and encoded STA script, bounded output and helper timeou
     return { kill: () => true }
   } })
   assert.equal((await picker.pick('ovpn')).status, 'cancelled')
+  assert.equal(buildWindowsPickerScript('ovpn').includes('OpenVPN v3 (.ovpn)'), true)
   assert.equal(buildWindowsPickerScript('image').includes('Image files'), true)
 })
 

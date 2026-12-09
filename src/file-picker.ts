@@ -37,7 +37,7 @@ export function resolveWindowsPowerShell(
 }
 
 export function buildWindowsPickerScript(kind: FilePickerKind): string {
-  const title = kind === 'ovpn' ? 'Chọn file cấu hình OpenVPN (.ovpn)' : 'Chọn ảnh chứa mã QR TOTP'
+  const title = kind === 'ovpn' ? 'Chọn file cấu hình OpenVPN v3 (.ovpn)' : 'Chọn ảnh chứa mã QR TOTP'
   const filter = kind === 'ovpn'
     ? 'OpenVPN config (*.ovpn)|*.ovpn|All files (*.*)|*.*'
     : 'Image files (*.png;*.jpg;*.jpeg;*.webp;*.bmp)|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All files (*.*)|*.*'
