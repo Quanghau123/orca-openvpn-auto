@@ -80,6 +80,8 @@ test('shows missing binary warning and creates a new VPN profile via file picker
   assert.notEqual(view.find({ text: /Chưa thấy OpenVPN CLI/ }), null)
 
   await view.press({ text: 'Thêm profile' })
+  assert.notEqual(view.find({ label: 'Đường dẫn file .ovpn (v3)' }), null)
+  assert.notEqual(view.find({ text: /OpenVPN v3 \(\.ovpn\) từ vpnportal/ }), null)
   await view.type({ label: 'Tên hiển thị' }, 'VPN CTY')
   await view.press({ text: 'Chọn file...' })
   await view.type({ label: 'Username' }, 'demo.user')
@@ -133,7 +135,7 @@ test('requests the full picker deadline, supports cancel and ignores a late sele
   const cancelling = view.press({ text: 'Hủy chọn file' })
   finish?.({ version: 1, status: 'selected', path: 'C:\\synthetic\\late.ovpn' })
   await Promise.all([picking, cancelling])
-  assert.equal(view.valueOf({ label: 'Đường dẫn file .ovpn' }), '')
+  assert.equal(view.valueOf({ label: 'Đường dẫn file .ovpn (v3)' }), '')
   assert.equal(view.find({ text: 'Chọn file...' })?.disabled, false)
   assert.deepEqual(view.errors, [])
   await view.unmount()

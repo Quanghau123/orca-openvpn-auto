@@ -14,7 +14,7 @@
 <form id="profile-form" autocomplete="off">
 <fieldset><legend>1. Thông tin kết nối</legend>
 <label>Tên hiển thị<input id="name" required maxlength="160"></label>
-<label>Đường dẫn file .ovpn<input id="ovpn-path" required></label><button id="pick-ovpn" type="button" data-action>Chọn file…</button>
+<label>Đường dẫn file .ovpn (v3)<input id="ovpn-path" required aria-describedby="ovpn-hint" placeholder="Chọn hoặc dán đường dẫn file .ovpn (v3)"></label><button id="pick-ovpn" type="button" data-action>Chọn file…</button><p id="ovpn-hint" class="muted">Tải và nhập file cấu hình OpenVPN v3 (.ovpn) từ vpnportal.</p>
 <label>Username<input id="username" required autocomplete="off"></label>
 </fieldset>
 <fieldset><legend>2. Chuỗi xác thực</legend><p>Kéo token lên hoặc xuống để đổi thứ tự. Có thể dùng các nút ↑ / ↓ bằng bàn phím.</p>

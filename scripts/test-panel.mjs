@@ -79,6 +79,8 @@ try {
     assert.equal(await page.locator('#status').textContent(),'Đã ngắt')
     assert.equal(await page.locator('#binary').isVisible(),true)
     await page.locator('#new-profile').click()
+    assert.equal(await page.getByLabel('Đường dẫn file .ovpn (v3)').getAttribute('id'),'ovpn-path')
+    assert.match(await page.locator('#ovpn-hint').textContent(),/OpenVPN v3 \(\.ovpn\).*vpnportal/)
     assert.equal(await page.locator('#auto-reconnect').isChecked(),false)
     assert.deepEqual(await sequence(),['password','otp'])
   })
