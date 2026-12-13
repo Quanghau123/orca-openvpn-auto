@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { connect as netConnect, createServer, Socket } from 'node:net'
 import { dirname } from 'node:path'
-import type { InstallCommandHint, OpenVpnInstallHints } from './protocol'
+import { classifyVpnError, type InstallCommandHint, type OpenVpnInstallHints } from './protocol'
 
 export interface OpenVpnBinaryInfo {
   path: string | null
@@ -93,11 +93,14 @@ export function isSupportedAuthPrompt(line: string): boolean {
 }
 
 export function sanitizeOpenVpnLog(message: string): string {
-  if (/auth[-_ ]?token|password|passwd|secret|>PASSWORD|>CHALLENGE|>NEED-OK|MANAGEMENT: CMD|PUSH_REPLY/i.test(message)) {
+  if (/auth[-_ ]?token|password|passwd|secret|>PASSWORD|>CHALLENGE|>NEED-OK|MANAGEMENT: CMD|PUSH_REPLY|CRV1:|otpauth:\/\/\S+/i.test(message)) {
     return 'OpenVPN: đã ẩn nội dung xác thực hoặc thông báo nhạy cảm.'
   }
   return message
 }
+
+const DIAGNOSTIC_LOG_PATTERN =
+  /RESOLVE:\s*Cannot resolve|TCP: connect to .* failed|Connection refused|Connection timed out|Connection reset|Inactivity timeout|Server poll timeout|TLS key negotiation failed|TLS handshake failed|Network is unreachable|No route to host|VERIFY ERROR|certificate verify failed|certificate has expired|Options error|Cannot load certificate|Cannot load private key|All TAP-Windows adapters|cannot open TUN\/TAP/i
 
 export function quoteWindowsArg(value: string): string {
   return `"${value.replace(/"/g, '\\"')}"`
@@ -327,9 +330,9 @@ function launchDirectProcess(
         lastStdoutError =
           'OpenVPN cần quyền Administrator để tạo card mạng ảo/route. Hãy bật OpenVPN Interactive Service hoặc chạy Orca bằng quyền Administrator.'
         onLog('error', lastStdoutError)
-      } else if (/\bERROR\b|\bFATAL\b|Cannot open/i.test(trimmed)) {
-        lastStdoutError = trimmed
-        onLog('error', trimmed)
+      } else if (/\bERROR\b|\bFATAL\b|Cannot open/i.test(trimmed) || DIAGNOSTIC_LOG_PATTERN.test(trimmed)) {
+        lastStdoutError = classifyVpnError(trimmed, { defaultCode: 500 }).formatted
+        onLog('error', lastStdoutError)
       }
     }
   }
@@ -477,7 +480,9 @@ export const startOpenVpnSession = async (
       closeWaiters.shift()?.()
     }
     callbacks.onClosed(
-      intentional ? 'Đã ngắt kết nối theo yêu cầu.' : (lastMgmtError ?? reason),
+      intentional
+        ? 'Đã ngắt kết nối theo yêu cầu.'
+        : classifyVpnError(lastMgmtError ?? reason, { defaultCode: 500 }).formatted,
       intentional
     )
   }
@@ -511,8 +516,8 @@ export const startOpenVpnSession = async (
     commander.enqueue('hold release')
   }
 
-  const rejectUnsupportedPrompt = () => {
-    lastMgmtError = 'OpenVPN yêu cầu kiểu xác thực chưa hỗ trợ. Phiên đã dừng; cần cấu hình tương thích.'
+  const rejectUnsupportedPrompt = (promptLine?: string) => {
+    lastMgmtError = classifyVpnError(promptLine ?? '>CHALLENGE:', { defaultCode: 400 }).formatted
     commander.clearAndSend('signal SIGTERM')
     handle.forceKill()
     finish(lastMgmtError)
@@ -536,7 +541,7 @@ export const startOpenVpnSession = async (
 
       if (line.startsWith('>PASSWORD:Need')) {
         if (!isSupportedAuthPrompt(line)) {
-          rejectUnsupportedPrompt()
+          rejectUnsupportedPrompt(line)
           return
         }
         if (authBusy) continue
@@ -551,8 +556,11 @@ export const startOpenVpnSession = async (
               () => callbacks.onLog('info', 'Đã tự động gửi username + password + TOTP tới OpenVPN.')
             )
           })
-          .catch(() => {
-            lastMgmtError = 'Không cấp thông tin xác thực. Hãy đăng nhập lại thủ công.'
+          .catch((err) => {
+            const detail = err instanceof Error ? err.message : ''
+            lastMgmtError = classifyVpnError(detail || 'Không cấp thông tin xác thực', {
+              defaultCode: 400
+            }).formatted
             callbacks.onLog('warn', lastMgmtError)
             commander.clearAndSend('signal SIGTERM')
             handle.forceKill()
@@ -565,14 +573,14 @@ export const startOpenVpnSession = async (
       }
 
       if (line.startsWith('>PASSWORD:Verification Failed')) {
-        if (line.includes('CRV1:')) { rejectUnsupportedPrompt(); return }
-        lastMgmtError = 'Xác thực VPN bị từ chối (AUTH_FAILED).'
+        if (line.includes('CRV1:')) { rejectUnsupportedPrompt(line); return }
+        lastMgmtError = classifyVpnError('AUTH_FAILED', { hadAuthFailure: true }).formatted
         callbacks.onAuthFailed()
         continue
       }
 
       if (line.startsWith('>CHALLENGE:') || line.startsWith('>NEED-OK:')) {
-        rejectUnsupportedPrompt()
+        rejectUnsupportedPrompt(line)
         return
       }
 
@@ -583,8 +591,8 @@ export const startOpenVpnSession = async (
 
       if (line.startsWith('ERROR:')) {
         const msg = line.slice('ERROR:'.length).trim()
-        lastMgmtError = msg
-        callbacks.onLog('error', msg)
+        lastMgmtError = classifyVpnError(msg, { defaultCode: 500 }).formatted
+        callbacks.onLog('error', lastMgmtError)
         continue
       }
 
@@ -595,19 +603,17 @@ export const startOpenVpnSession = async (
           const flags = line.slice(firstComma + 1, secondComma)
           const msg = line.slice(secondComma + 1).trim()
           if (msg.includes('MANAGEMENT: CMD')) continue
-          if (msg.includes('AUTH_FAILED')) {
-            lastMgmtError = 'Xác thực VPN bị từ chối (AUTH_FAILED).'
+          if (msg.includes('AUTH_FAILED') || /auth-failure/i.test(msg)) {
+            lastMgmtError = classifyVpnError('AUTH_FAILED', { hadAuthFailure: true }).formatted
             callbacks.onAuthFailed()
             continue
           }
           if (flags.includes('F') || flags.includes('E') || /\b(ERROR|FATAL)\b/i.test(msg)) {
-            if (/Access is denied|Administrator privileges|CreateIpForwardEntry/i.test(msg)) {
-              lastMgmtError =
-                'OpenVPN thiếu quyền tạo route/card mạng ảo. Hãy đảm bảo dịch vụ OpenVPNServiceInteractive đang chạy.'
-            } else {
-              lastMgmtError = msg
-            }
+            lastMgmtError = classifyVpnError(msg, { defaultCode: 500 }).formatted
             callbacks.onLog('error', lastMgmtError)
+          } else if (DIAGNOSTIC_LOG_PATTERN.test(msg)) {
+            lastMgmtError = classifyVpnError(msg, { defaultCode: 500 }).formatted
+            callbacks.onLog('warn', lastMgmtError)
           } else if (flags.includes('W')) {
             if (!msg.includes('Using --management on a TCP port WITHOUT passwords')) {
               callbacks.onLog('warn', msg)

@@ -1,5 +1,5 @@
 import type {} from 'orca/frame'
-import { authModeToFlags, authOrderFromFlags, describePickerError, flagsFromAuthOrder, PICKER_REQUEST_TIMEOUT_MS, validateAuthOrder, type AuthToken, type SaveProfileInput, type VpnProfileSummary, type VpnSnapshot } from './protocol.js'
+import { authModeToFlags, authOrderFromFlags, classifyVpnError, describePickerError, flagsFromAuthOrder, PICKER_REQUEST_TIMEOUT_MS, validateAuthOrder, type AuthToken, type SaveProfileInput, type TotpAlgorithm, type VpnProfileSummary, type VpnSnapshot } from './protocol.js'
 
 const byId = <T extends HTMLElement>(id: string): T => {
   const element = document.getElementById(id)
@@ -14,6 +14,7 @@ let snapshot: VpnSnapshot | null = null
 let profileRenderKey = ''
 let editing: VpnProfileSummary | undefined
 let order: AuthToken[] = ['password', 'otp']
+let totpConfig: { algorithm: TotpAlgorithm; digits: number; period: number } = { algorithm: 'sha1', digits: 6, period: 30 }
 let busy = false
 let disposed = false
 let formEpoch = 0
@@ -41,9 +42,14 @@ async function request<K extends keyof import('orca').PluginRequests>(name: K, .
 
 function errorMessage(error: unknown): string {
   const code = (error as { code?: string } | null)?.code
-  if (code === 'timeout') return 'Yêu cầu hết thời gian. Hãy thử lại.'
-  if (code === 'invalid_params') return 'Thông tin chưa hợp lệ. Kiểm tra tên, đường dẫn, username, mật khẩu và khóa TOTP.'
-  return 'Không thực hiện được yêu cầu. Hãy thử lại hoặc kiểm tra trạng thái VPN.'
+  if (code === 'timeout') return classifyVpnError('timeout', { defaultCode: 500 }).formatted
+  if (code === 'invalid_params') return classifyVpnError(error, { defaultCode: 400 }).formatted
+  return classifyVpnError(error, { defaultCode: 500 }).formatted
+}
+
+function setActionError(message: string): void {
+  text('error', message)
+  show('error', Boolean(message))
 }
 
 function setBusy(value: boolean): void {
@@ -61,32 +67,27 @@ function available(button: HTMLButtonElement, enabled: boolean): void {
 async function action(run: () => Promise<void>): Promise<void> {
   if (busy || disposed) return
   setBusy(true)
-  text('error', '')
-  try { await run() } catch (error) { if (!disposed) text('error', errorMessage(error)) }
+  setActionError('')
+  try { await run() } catch (error) { if (!disposed) setActionError(errorMessage(error)) }
   finally { if (!disposed) setBusy(false) }
 }
 
 function applySnapshot(next: VpnSnapshot): void {
   if (disposed) return
   // Only known snapshot events from the bridge are used; no HTML from worker data is rendered.
-  if (!next || !Array.isArray(next.profiles) || !Array.isArray(next.logs)) return
+  if (!next || !Array.isArray(next.profiles)) return
   snapshot = next
   const labels = {disconnected:'Đã ngắt', connecting:'Đang kết nối…', connected:'Đã kết nối', reconnecting:'Đang thử lại…', error:'Lỗi kết nối'}
   text('status', labels[next.state] ?? 'Chưa rõ trạng thái')
   byId('status').dataset.state = next.state
   const times = [next.connectedAt ? `Kết nối: ${new Date(next.connectedAt).toLocaleString()}` : '', next.lastReconnectAt ? `Đăng nhập lại: ${new Date(next.lastReconnectAt).toLocaleString()}` : '', next.cooldownUntil ? `Nghỉ đến: ${new Date(next.cooldownUntil).toLocaleString()}` : ''].filter(Boolean)
   text('connection', [next.activeProfileName, next.vpnIp, ...times, `Lần thử: ${next.retryCount} · đợt ${next.retryCycle + 1}`].filter(Boolean).join(' · '))
-  text('last-error', next.lastError ?? '')
+  const lastErr = next.lastError ?? ''
+  text('last-error', lastErr)
+  show('last-error', Boolean(lastErr))
   show('disconnect', ['connected','connecting','reconnecting'].includes(next.state))
   show('binary', next.binaryKind === 'missing')
   text('install', `${next.installHints.primary.os}: ${next.installHints.primary.command}\n${next.installHints.others.map(h => `${h.os}: ${h.command}`).join('\n')}`)
-  const logs = byId('logs')
-  logs.replaceChildren(...next.logs.map(log => {
-    const p = document.createElement('p'); p.className = log.level
-    p.textContent = `[${new Date(log.at).toLocaleTimeString()}] ${log.message}`
-    return p
-  }))
-  text('log-count', String(next.logs.length))
   const key = JSON.stringify([next.profiles, next.activeProfileId, next.state, next.binaryKind])
   if (profileRenderKey !== key) { profileRenderKey = key; renderProfiles(next) }
 }
@@ -186,8 +187,11 @@ function openForm(profile?: VpnProfileSummary): void {
   order = profile?.authOrder ? validateAuthOrder(profile.authOrder) : authOrderFromFlags(flags)
   input('auto-totp').checked = flags.autoTotp
   input('auto-reconnect').checked = profile?.autoReconnect ?? false
-  byId<HTMLSelectElement>('algorithm').value = profile?.totpAlgorithm ?? 'sha1'
-  input('digits').value = String(profile?.totpDigits ?? 6); input('period').value = String(profile?.totpPeriod ?? 30)
+  totpConfig = {
+    algorithm: profile?.totpAlgorithm ?? 'sha1',
+    digits: profile?.totpDigits ?? 6,
+    period: profile?.totpPeriod ?? 30
+  }
   input('retries').value = String(profile?.maxRetries ?? 3); input('retry-delay').value = String(profile?.retryDelaySec ?? 10); input('cooldown').value = String(profile?.cooldownDelaySec ?? 120)
   input('password').placeholder = profile?.hasPassword ? 'Để trống để giữ mật khẩu đã lưu' : 'Mật khẩu tĩnh'
   input('totp-secret').placeholder = profile?.hasTotpSecret ? 'Để trống để giữ khóa đã lưu' : 'Base32 hoặc otpauth://…'
@@ -202,7 +206,8 @@ function clearSensitive(): void {
 }
 function closeForm(): void {
   formEpoch++; picker?.abort(); picker = null
-  editing = undefined; clearSensitive(); show('form-card', false); text('error',''); text('picker-error',''); show('picker-pending',false)
+  editing = undefined; totpConfig = { algorithm: 'sha1', digits: 6, period: 30 }
+  clearSensitive(); show('form-card', false); setActionError(''); text('picker-error',''); show('picker-pending',false)
 }
 
 async function browse(kind: 'ovpn' | 'image'): Promise<void> {
@@ -227,8 +232,7 @@ async function importQr(source: {source:'clipboard'} | {source:'file';path:strin
   const result = await request('vpn.decodeQr', source)
   if (epoch !== formEpoch || disposed) return
   input('totp-secret').value = result.totpSecret
-  byId<HTMLSelectElement>('algorithm').value = result.algorithm
-  input('digits').value = String(result.digits); input('period').value = String(result.period)
+  totpConfig = { algorithm: result.algorithm, digits: result.digits, period: result.period }
   if (!input('username').value.trim() && result.suggestedUsername) input('username').value = result.suggestedUsername
   if (!input('name').value.trim() && result.issuer) input('name').value = result.issuer
   text('qr-note', 'Đã nhập khóa từ QR. Khóa được che trong ô nhập. Bấm Thử sinh mã OTP để kiểm tra.')
@@ -246,7 +250,7 @@ form.addEventListener('submit', event => {
     const payload: SaveProfileInput = {
       ...(editing ? {id:editing.id} : {}), name:input('name').value, ovpnPath:input('ovpn-path').value, username:input('username').value,
       authOrder:validateAuthOrder(order), autoTotp:input('auto-totp').checked,
-      totpAlgorithm: byId<HTMLSelectElement>('algorithm').value as 'sha1'|'sha256'|'sha512', totpDigits:Number(input('digits').value), totpPeriod:Number(input('period').value),
+      totpAlgorithm: totpConfig.algorithm, totpDigits: totpConfig.digits, totpPeriod: totpConfig.period,
       autoReconnect:input('auto-reconnect').checked, maxRetries:Number(input('retries').value), retryDelaySec:Number(input('retry-delay').value), cooldownDelaySec:Number(input('cooldown').value),
       ...(input('password').value ? {password:input('password').value} : {}), ...(input('totp-secret').value ? {totpSecret:input('totp-secret').value} : {})
     }
@@ -265,7 +269,7 @@ onClick('qr-clipboard', () => void action(() => importQr({source:'clipboard'})))
 onClick('qr-import', () => void action(() => importQr({source:'file',path:input('qr-path').value})))
 onClick('test-totp', () => void action(async () => {
   const epoch = formEpoch
-  const result = await request('vpn.testTotp', {totpSecret:input('totp-secret').value, algorithm:byId<HTMLSelectElement>('algorithm').value as 'sha1'|'sha256'|'sha512',digits:Number(input('digits').value),period:Number(input('period').value)})
+  const result = await request('vpn.testTotp', {totpSecret:input('totp-secret').value, algorithm:totpConfig.algorithm, digits:totpConfig.digits, period:totpConfig.period})
   if (epoch === formEpoch && !disposed) displayOtp(result)
 }))
 onClick('hide-otp', () => { text('otp-preview',''); show('otp-preview-card', false); clearTimeout(transientTimer) })

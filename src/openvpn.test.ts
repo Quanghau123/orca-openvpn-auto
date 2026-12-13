@@ -123,3 +123,60 @@ test('serializes OpenVPN management commands until SUCCESS/ERROR ack', () => {
   assert.equal(passwordAcked, true)
   commander.dispose()
 })
+
+test('captures DNS and TLS timeout errors from management >LOG lines and classifies as 500', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vpn-err-test-'))
+  const dummy = join(dir, 'dummy.ovpn')
+  writeFileSync(dummy, 'synthetic test only')
+  try {
+    for (const [logLine, pattern] of [
+      ['>LOG:1700000000,N,RESOLVE: Cannot resolve host address: vpn.example.com:1194', /^\[500 · Lỗi phía Server\].*DNS/],
+      ['>LOG:1700000000,E,TLS Error: TLS key negotiation failed to occur within 60 seconds', /^\[500 · Lỗi phía Server\].*TLS/]
+    ] as const) {
+      let socket: Socket | undefined
+      let connected!: () => void
+      const accepted = new Promise<void>((resolve) => { connected = resolve })
+      let closedReason = ''
+      let closedResolve!: () => void
+      const closedDone = new Promise<void>((resolve) => { closedResolve = resolve })
+      const server = createServer((peer) => {
+        socket = peer
+        peer.on('error', () => undefined)
+        peer.on('data', () => peer.write('SUCCESS: ok\r\n'))
+        connected()
+      })
+      const session = await startOpenVpnSession(
+        'never-executed',
+        dummy,
+        {
+          getCredentials: async () => ({ username: 'demo', passwordWithOtp: 'pass123456' }),
+          onConnected: () => undefined,
+          onAuthFailed: () => undefined,
+          onLog: () => undefined,
+          onClosed: (reason) => {
+            closedReason = reason
+            closedResolve()
+          }
+        },
+        async (port) => {
+          await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve))
+          return { kind: 'direct', onExit: () => undefined, forceKill: () => socket?.destroy(), lastError: () => null }
+        }
+      )
+      try {
+        await accepted
+        socket!.write(`${logLine}\r\n`)
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        socket!.destroy()
+        await closedDone
+        assert.match(closedReason, pattern)
+      } finally {
+        await session.disconnect()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
+    }
+  } finally {
+    assert.equal(dirname(resolve(dir)), resolve(tmpdir()))
+    rmSync(dir, { recursive: true })
+  }
+})

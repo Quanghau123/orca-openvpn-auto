@@ -20,19 +20,17 @@ import {
   read,
   RelativeTime,
   Row,
-  Select,
   Separator,
   set,
   Spinner,
   Stack,
   Switch,
-  Tab,
-  Tabs,
   Text,
   type PanelContext
 } from 'orca'
 import {
   authModeToFlags,
+  classifyVpnError,
   describeAuthFlags,
   flagsToAuthMode,
   describePickerError,
@@ -47,7 +45,6 @@ import {
 } from './protocol'
 
 const snapshotAtom = atom<VpnSnapshot | null>(null)
-const activeTabAtom = atom('activeTab', 'profiles')
 const formOpenAtom = atom('formOpen', false)
 const editingIdAtom = atom<string | null>('editingId', null)
 const nameAtom = atom('formName', '')
@@ -229,7 +226,7 @@ async function importQr(
       set(nameAtom, res.issuer)
     }
   } catch (err) {
-    set(formErrorAtom, err instanceof Error ? err.message : String(err))
+    set(formErrorAtom, classifyVpnError(err, { defaultCode: 400 }).formatted)
   } finally {
     set(actionBusyAtom, false)
   }
@@ -247,7 +244,7 @@ async function testFormTotp(): Promise<void> {
     })
     set(formOtpTestAtom, res)
   } catch (err) {
-    set(formErrorAtom, err instanceof Error ? err.message : String(err))
+    set(formErrorAtom, classifyVpnError(err, { defaultCode: 400 }).formatted)
   }
 }
 
@@ -282,7 +279,7 @@ async function saveProfile(): Promise<void> {
     set(snapshotAtom, next)
     closeForm()
   } catch (err) {
-    set(formErrorAtom, err instanceof Error ? err.message : String(err))
+    set(formErrorAtom, classifyVpnError(err, { defaultCode: 400 }).formatted)
   } finally {
     set(actionBusyAtom, false)
   }
@@ -340,14 +337,6 @@ async function previewOtp(profile: VpnProfileSummary): Promise<void> {
 async function redetectBinary(): Promise<void> {
   const next = await plugin.request('vpn.redetectBinary')
   set(snapshotAtom, next)
-}
-
-function formatLogTime(ms: number): string {
-  const d = new Date(ms)
-  const hh = String(d.getHours()).padStart(2, '0')
-  const mm = String(d.getMinutes()).padStart(2, '0')
-  const ss = String(d.getSeconds()).padStart(2, '0')
-  return `${hh}:${mm}:${ss}`
 }
 
 function profileAuthBadges(p: VpnProfileSummary): {
@@ -488,6 +477,12 @@ export default function Panel() {
               Tự đăng nhập lại gần nhất: <RelativeTime at={snap.lastReconnectAt} />
             </Text>
           ) : null}
+
+          {snap.lastError ? (
+            <Callout tone="danger" title="Chi tiết lỗi" icon="error">
+              <Text size="xs">{snap.lastError}</Text>
+            </Callout>
+          ) : null}
         </Stack>
       </Box>
 
@@ -516,12 +511,6 @@ export default function Panel() {
               </Button>
             </Row>
           </Stack>
-        </Callout>
-      ) : null}
-
-      {snap.lastError ? (
-        <Callout tone="danger" title="Thông báo gần nhất" icon="error">
-          <Text size="xs">{snap.lastError}</Text>
         </Callout>
       ) : null}
 
@@ -750,45 +739,6 @@ export default function Panel() {
                               ) : null}
                             </Row>
                           ) : null}
-
-                          <Collapsible
-                            title="Cấu hình TOTP nâng cao (mặc định SHA1 · 6 số · 30s)"
-                            defaultOpen={false}
-                          >
-                            <Stack gap="xs">
-                              <Field label="Thuật toán Hash">
-                                <Select
-                                  label="Thuật toán Hash"
-                                  labelHidden
-                                  value={read(totpAlgorithmAtom)}
-                                  options={[
-                                    { value: 'sha1', label: 'SHA-1 (chuẩn mặc định)' },
-                                    { value: 'sha256', label: 'SHA-256' },
-                                    { value: 'sha512', label: 'SHA-512' }
-                                  ]}
-                                  onChange={(v) => set(totpAlgorithmAtom, v as TotpAlgorithm)}
-                                />
-                              </Field>
-                              <Stack gap="xs">
-                                <Field label="Số chữ số (6–8)">
-                                  <Input
-                                    label="Số chữ số"
-                                    labelHidden
-                                    value={read(totpDigitsAtom)}
-                                    onChange={(v) => set(totpDigitsAtom, v)}
-                                  />
-                                </Field>
-                                <Field label="Chu kỳ giây (30)">
-                                  <Input
-                                    label="Chu kỳ giây"
-                                    labelHidden
-                                    value={read(totpPeriodAtom)}
-                                    onChange={(v) => set(totpPeriodAtom, v)}
-                                  />
-                                </Field>
-                              </Stack>
-                            </Stack>
-                          </Collapsible>
                         </Stack>
                       ) : null}
                     </Stack>
@@ -856,143 +806,107 @@ export default function Panel() {
           </Stack>
         </Card>
       ) : (
-        <Tabs
-          label="Điều hướng VPN Auto"
-          value={read(activeTabAtom)}
-          onChange={(tab) => set(activeTabAtom, tab)}
-        >
-          <Tab value="profiles" label={`Profiles (${snap.profiles.length})`} icon="layers">
-            <Stack gap="sm">
-              <Row justify="between" align="center">
-                <Text size="xs" muted>
-                  Chọn một profile để kết nối nhanh hoặc chỉnh sửa cấu hình.
-                </Text>
-                <Button size="xs" icon="add" variant="outline" onPress={openCreateForm}>
-                  Thêm profile
-                </Button>
-              </Row>
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Text size="xs" muted>
+              Chọn một profile để kết nối nhanh hoặc chỉnh sửa cấu hình.
+            </Text>
+            <Button size="xs" icon="add" variant="outline" onPress={openCreateForm}>
+              Thêm profile
+            </Button>
+          </Row>
 
-              {snap.profiles.length === 0 ? (
-                <EmptyState
-                  icon="globe"
-                  title="Chưa có profile VPN"
-                  description="Thêm file .ovpn, username và kiểu xác thực để tự động kết nối an toàn."
-                />
-              ) : null}
+          {snap.profiles.length === 0 ? (
+            <EmptyState
+              icon="globe"
+              title="Chưa có profile VPN"
+              description="Thêm file .ovpn, username và kiểu xác thực để tự động kết nối an toàn."
+            />
+          ) : null}
 
-              {snap.profiles.map((p) => {
-                const isActive = snap.activeProfileId === p.id && isRunning
-                const badges = profileAuthBadges(p)
-                const flagsForProfile = {
-                  usePassword: p.usePassword ?? authModeToFlags(p.authMode).usePassword,
-                  useOtp: p.useOtp ?? authModeToFlags(p.authMode).useOtp,
-                  autoTotp: p.autoTotp ?? authModeToFlags(p.authMode).autoTotp,
-                  otpFirst: p.otpFirst ?? authModeToFlags(p.authMode).otpFirst
-                }
-                const needsManualOtp = flagsForProfile.useOtp && !flagsForProfile.autoTotp
-                return (
-                  <Card key={p.id} title={p.name} description={`${p.username} · ${p.ovpnPath}`}>
-                    <Stack gap="xs">
-                      <Row gap="xs" wrap>
-                        <Badge tone={badges.passTone}>{badges.passLabel}</Badge>
-                        <Badge tone={badges.otpTone}>{badges.otpLabel}</Badge>
-                        <Badge tone={badges.retryTone}>{badges.retryLabel}</Badge>
-                      </Row>
-                      {needsManualOtp && !isActive ? (
-                        <Field label="Mã OTP 6 số hiện tại">
-                          <Input
-                            label="Mã OTP 6 số"
-                            labelHidden
-                            placeholder="Nhập mã 6 số (VD: 514617)"
-                            value={manualOtpMap[p.id] ?? ''}
-                            onChange={(v) =>
-                              set(manualOtpByProfileAtom, {
-                                ...read(manualOtpByProfileAtom),
-                                [p.id]: v
-                              })
-                            }
-                          />
-                        </Field>
-                      ) : null}
-                      <Row gap="xs" wrap>
-                        {isActive ? (
-                          <Button
-                            size="xs"
-                            tone="danger"
-                            variant="outline"
-                            icon="stop"
-                            disabled={isBusy}
-                            onPress={disconnectVpn}
-                          >
-                            Ngắt
-                          </Button>
-                        ) : (
-                          <Button
-                            size="xs"
-                            tone="accent"
-                            icon="play"
-                            disabled={isBusy || snap.binaryKind === 'missing'}
-                            onPress={() => connectProfile(p.id)}
-                          >
-                            Kết nối
-                          </Button>
-                        )}
-                        {flagsForProfile.useOtp && flagsForProfile.autoTotp && p.hasTotpSecret ? (
-                          <Button size="xs" variant="ghost" onPress={() => previewOtp(p)}>
-                            Xem OTP
-                          </Button>
-                        ) : null}
-                        <IconButton
-                          icon="edit"
-                          label="Sửa profile"
-                          size="xs"
-                          variant="ghost"
-                          onPress={() => openEditForm(p)}
-                        />
-                        <IconButton
-                          icon="delete"
-                          label="Xóa profile"
-                          size="xs"
-                          variant="ghost"
-                          tone="danger"
-                          onPress={() => deleteProfile(p.id)}
-                        />
-                      </Row>
-                    </Stack>
-                  </Card>
-                )
-              })}
-            </Stack>
-          </Tab>
-
-          <Tab value="logs" label={`Nhật ký (${snap.logs.length})`} icon="terminal">
-            <Box padding="sm" border radius="md" background="muted" maxHeight={320} scroll="y">
-              {snap.logs.length === 0 ? (
-                <Text size="xs" muted>
-                  Chưa có nhật ký nào.
-                </Text>
-              ) : (
+          {snap.profiles.map((p) => {
+            const isActive = snap.activeProfileId === p.id && isRunning
+            const badges = profileAuthBadges(p)
+            const flagsForProfile = {
+              usePassword: p.usePassword ?? authModeToFlags(p.authMode).usePassword,
+              useOtp: p.useOtp ?? authModeToFlags(p.authMode).useOtp,
+              autoTotp: p.autoTotp ?? authModeToFlags(p.authMode).autoTotp,
+              otpFirst: p.otpFirst ?? authModeToFlags(p.authMode).otpFirst
+            }
+            const needsManualOtp = flagsForProfile.useOtp && !flagsForProfile.autoTotp
+            return (
+              <Card key={p.id} title={p.name} description={`${p.username} · ${p.ovpnPath}`}>
                 <Stack gap="xs">
-                  {snap.logs.map((entry, idx) => (
-                    <Text
-                      key={`${entry.at}-${idx}`}
+                  <Row gap="xs" wrap>
+                    <Badge tone={badges.passTone}>{badges.passLabel}</Badge>
+                    <Badge tone={badges.otpTone}>{badges.otpLabel}</Badge>
+                    <Badge tone={badges.retryTone}>{badges.retryLabel}</Badge>
+                  </Row>
+                  {needsManualOtp && !isActive ? (
+                    <Field label="Mã OTP 6 số hiện tại">
+                      <Input
+                        label="Mã OTP 6 số"
+                        labelHidden
+                        placeholder="Nhập mã 6 số (VD: 514617)"
+                        value={manualOtpMap[p.id] ?? ''}
+                        onChange={(v) =>
+                          set(manualOtpByProfileAtom, {
+                            ...read(manualOtpByProfileAtom),
+                            [p.id]: v
+                          })
+                        }
+                      />
+                    </Field>
+                  ) : null}
+                  <Row gap="xs" wrap>
+                    {isActive ? (
+                      <Button
+                        size="xs"
+                        tone="danger"
+                        variant="outline"
+                        icon="stop"
+                        disabled={isBusy}
+                        onPress={disconnectVpn}
+                      >
+                        Ngắt
+                      </Button>
+                    ) : (
+                      <Button
+                        size="xs"
+                        tone="accent"
+                        icon="play"
+                        disabled={isBusy || snap.binaryKind === 'missing'}
+                        onPress={() => connectProfile(p.id)}
+                      >
+                        Kết nối
+                      </Button>
+                    )}
+                    {flagsForProfile.useOtp && flagsForProfile.autoTotp && p.hasTotpSecret ? (
+                      <Button size="xs" variant="ghost" onPress={() => previewOtp(p)}>
+                        Xem OTP
+                      </Button>
+                    ) : null}
+                    <IconButton
+                      icon="edit"
+                      label="Sửa profile"
                       size="xs"
-                      tone={
-                        entry.level === 'error'
-                          ? 'danger'
-                          : entry.level === 'warn'
-                            ? 'warning'
-                            : 'neutral'
-                      }
-                    >
-                      [{formatLogTime(entry.at)}] {entry.message}
-                    </Text>
-                  ))}
+                      variant="ghost"
+                      onPress={() => openEditForm(p)}
+                    />
+                    <IconButton
+                      icon="delete"
+                      label="Xóa profile"
+                      size="xs"
+                      variant="ghost"
+                      tone="danger"
+                      onPress={() => deleteProfile(p.id)}
+                    />
+                  </Row>
                 </Stack>
-              )}
-            </Box>
-          </Tab>
-        </Tabs>
+              </Card>
+            )
+          })}
+        </Stack>
       )}
     </Stack>
   )

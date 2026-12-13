@@ -13,7 +13,9 @@ import {
 import {
   authModeToFlags,
   authOrderFromFlags,
+  classifyVpnError,
   flagsFromAuthOrder,
+  formatVpnError,
   validateAuthOrder,
   flagsToAuthMode,
   type FilePickerResult,
@@ -30,7 +32,7 @@ import {
   type VpnStatusState
 } from './protocol'
 import { readAndDecodeQr } from './qr'
-import { generateTotp } from './totp'
+import { generateTotp, parseTotpInput } from './totp'
 
 const STORAGE_PROFILES_KEY = 'vpn.profiles.v1'
 const STORAGE_ACTIVE_ID_KEY = 'vpn.activeProfileId.v1'
@@ -376,7 +378,10 @@ export function createWorker(deps: WorkerDeps = {}) {
       binaryInfo = detectBinary()
       if (!binaryInfo.path) {
         state = 'error'
-        lastError = `Chưa tìm thấy openvpn CLI. Cài bằng: ${installHints.primary.command} rồi bấm Kiểm tra lại.`
+        lastError = formatVpnError(
+          400,
+          `Chưa tìm thấy OpenVPN CLI (openvpn.exe). Cài bằng: ${installHints.primary.command} rồi bấm Kiểm tra lại.`
+        )
         pushLog('error', lastError)
         await syncUi()
         return
@@ -386,7 +391,7 @@ export function createWorker(deps: WorkerDeps = {}) {
       const profile = profiles.find((p) => p.id === profileId)
       if (!profile) {
         state = 'error'
-        lastError = 'Không tìm thấy profile VPN đã chọn.'
+        lastError = formatVpnError(400, 'Không tìm thấy profile VPN đã chọn.')
         pushLog('error', lastError)
         await syncUi()
         return
@@ -399,9 +404,12 @@ export function createWorker(deps: WorkerDeps = {}) {
 
       if (!profile.username || (profile.usePassword && !staticPassword)) {
         state = 'error'
-        lastError = profile.usePassword
-          ? `Profile "${profile.name}" chưa có đủ username hoặc password.`
-          : `Profile "${profile.name}" chưa có username.`
+        lastError = formatVpnError(
+          400,
+          profile.usePassword
+            ? `Profile "${profile.name}" chưa có đủ tên đăng nhập hoặc mật khẩu.`
+            : `Profile "${profile.name}" chưa có tên đăng nhập.`
+        )
         pushLog('error', lastError)
         await syncUi()
         return
@@ -410,7 +418,10 @@ export function createWorker(deps: WorkerDeps = {}) {
       const manualOtp = oneTimeOtp?.trim() ?? ''
       if (profile.useOtp && !profile.autoTotp && !manualOtp) {
         state = 'error'
-        lastError = `Profile "${profile.name}" đang dùng chế độ OTP thủ công. Vui lòng nhập mã OTP 6 số rồi bấm Kết nối.`
+        lastError = formatVpnError(
+          400,
+          `Profile "${profile.name}" đang dùng chế độ OTP thủ công. Vui lòng nhập mã OTP 6 số rồi bấm Kết nối.`
+        )
         pushLog('error', lastError)
         await syncUi()
         return
@@ -418,7 +429,10 @@ export function createWorker(deps: WorkerDeps = {}) {
 
       if (profile.useOtp && profile.autoTotp && !totpSecret) {
         state = 'error'
-        lastError = `Profile "${profile.name}" đang bật tự sinh TOTP nhưng chưa lưu khóa TOTP Secret.`
+        lastError = formatVpnError(
+          400,
+          `Profile "${profile.name}" đang bật tự sinh TOTP nhưng chưa lưu khóa TOTP.`
+        )
         pushLog('error', lastError)
         await syncUi()
         return
@@ -451,7 +465,10 @@ export function createWorker(deps: WorkerDeps = {}) {
         state = 'disconnected'
         connectedAt = null
         vpnIp = null
-        lastError = 'Phiên VPN cần đăng nhập lại. Hãy bấm Kết nối và nhập OTP mới nếu dùng OTP thủ công.'
+        lastError = formatVpnError(
+          400,
+          'Phiên VPN cần đăng nhập lại thủ công. Hãy bấm Kết nối và nhập OTP mới nếu dùng OTP thủ công.'
+        )
         pushLog('info', lastError)
         void session?.disconnect()
         void syncUi()
@@ -514,7 +531,8 @@ export function createWorker(deps: WorkerDeps = {}) {
             if (sessionToken !== activeSessionToken) return
             authRejected = true
             hadAuthFailure = true
-            pushLog('warn', 'Xác thực bị từ chối (AUTH_FAILED).')
+            lastError = classifyVpnError('AUTH_FAILED', { hadAuthFailure: true }).formatted
+            pushLog('warn', lastError)
             void syncUi()
           },
           onReconnecting: () => {
@@ -527,8 +545,17 @@ export function createWorker(deps: WorkerDeps = {}) {
           },
           onClosed: (reason, intentional) => {
             if (sessionToken !== activeSessionToken) return
-            const terminalFailure = /Administrator privileges|Access is denied|Interactive Service từ chối|kiểu xác thực chưa hỗ trợ|Không cấp thông tin xác thực/i.test(reason)
-            reason = redactSessionText(reason)
+            const terminalFailure =
+              /Administrator privileges|Access is denied|Interactive Service|OpenVPNServiceInteractive|thiếu quyền quản trị|kiểu xác thực.*chưa.*hỗ trợ|Không cấp thông tin xác thực|Không tìm thấy.*file cấu hình \.ovpn|File cấu hình \.ovpn không hợp lệ|Khóa TOTP không hợp lệ/i.test(
+                reason
+              )
+            const classifiedReason = intentional
+              ? redactSessionText(reason)
+              : classifyVpnError(reason, {
+                  hadAuthFailure,
+                  defaultCode: 500,
+                  secrets: [staticPassword, totpSecret, manualOtp, ...issuedOtps]
+                }).formatted
             activeSession = null
             connectedAt = null
             vpnIp = null
@@ -538,7 +565,7 @@ export function createWorker(deps: WorkerDeps = {}) {
               retryCount = 0
               retryCycle = 0
               cooldownUntil = null
-              pushLog('info', reason)
+              pushLog('info', classifiedReason)
               void syncUi()
               return
             }
@@ -553,11 +580,11 @@ export function createWorker(deps: WorkerDeps = {}) {
               retryCount += 1
               state = 'reconnecting'
               cooldownUntil = null
-              lastError = reason
+              lastError = classifiedReason
               const delayMs = profile.retryDelaySec * 1000
               pushLog(
                 'warn',
-                `${reason} Tự thử lại sau ${profile.retryDelaySec}s (${retryCount}/${profile.maxRetries}).`
+                `${classifiedReason} Tự thử lại sau ${profile.retryDelaySec}s (${retryCount}/${profile.maxRetries}).`
               )
               void syncUi()
               reconnectTimer = setTimeout(() => {
@@ -570,7 +597,7 @@ export function createWorker(deps: WorkerDeps = {}) {
               retryCount = 0
               retryCycle += 1
               state = 'reconnecting'
-              lastError = reason
+              lastError = classifiedReason
               const delayMs = profile.cooldownDelaySec * 1000
               cooldownUntil = now() + delayMs
               pushLog(
@@ -588,9 +615,7 @@ export function createWorker(deps: WorkerDeps = {}) {
 
             state = 'error'
             cooldownUntil = null
-            lastError = hadAuthFailure
-              ? `${reason} (Kiểm tra lại thông tin đăng nhập hoặc TOTP secret.)`
-              : reason
+            lastError = classifiedReason
             pushLog('error', lastError)
             void notifyFailure('VPN Auto mất kết nối', lastError)
             void syncUi()
@@ -605,7 +630,10 @@ export function createWorker(deps: WorkerDeps = {}) {
         if (sessionToken !== activeSessionToken) return
         activeSession = null
         state = 'error'
-        lastError = redactSessionText(err instanceof Error ? err.message : String(err))
+        lastError = classifyVpnError(err, {
+          defaultCode: 400,
+          secrets: [staticPassword, totpSecret, manualOtp, ...issuedOtps]
+        }).formatted
         pushLog('error', lastError)
         await syncUi()
       }
@@ -708,16 +736,24 @@ export function createWorker(deps: WorkerDeps = {}) {
         input.totpSecret.trim().length > 0
       ) {
         try {
-          generateTotp(input.totpSecret.trim(), now(), {
+          const parsedTotp = parseTotpInput(input.totpSecret.trim(), {
             algorithm: nextItem.totpAlgorithm,
             digits: nextItem.totpDigits,
             period: nextItem.totpPeriod
           })
+          generateTotp(input.totpSecret.trim(), now(), {
+            algorithm: parsedTotp.algorithm,
+            digits: parsedTotp.digits,
+            period: parsedTotp.period
+          })
+          nextItem.totpAlgorithm = parsedTotp.algorithm
+          nextItem.totpDigits = parsedTotp.digits
+          nextItem.totpPeriod = parsedTotp.period
         } catch (err) {
           const msg =
             err instanceof Error && err.message.includes('Bạn đang nhập')
               ? err.message
-              : 'TOTP Secret không hợp lệ (cần chuỗi Base32 hoặc URI otpauth://...).'
+              : 'Khóa TOTP không hợp lệ (cần chuỗi Base32 hợp lệ hoặc mã QR TOTP).'
           throw Object.assign(new Error(msg), { code: 'invalid_params' })
         }
       }
