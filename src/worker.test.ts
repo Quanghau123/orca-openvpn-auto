@@ -1,5 +1,6 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OpenVpnSessionCallbacks } from './openvpn'
+import { classifyVpnError } from './protocol'
 import { createWorker } from './worker'
 
 const RFC_SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
@@ -303,4 +304,153 @@ test('supports vpn.pickFile, otp_only checkbox mode, and 2-tier cooldown anti-sp
   assert.equal(snap.cooldownUntil, clock + 120_000)
 
   await worker.deactivate()
+})
+
+test('classifies specific 400/500 VPN errors, provides 400/500 fallbacks, and sanitizes secrets', () => {
+  const authErr = classifyVpnError('AUTH_FAILED', { hadAuthFailure: true })
+  assert.equal(authErr.code, 400)
+  assert.match(authErr.formatted, /^\[400 · Lỗi phía Client\].*AUTH_FAILED/)
+
+  const missingOvpn = classifyVpnError('Không tìm thấy file cấu hình .ovpn: C:\\vpn\\missing.ovpn')
+  assert.equal(missingOvpn.code, 400)
+  assert.match(missingOvpn.formatted, /^\[400 · Lỗi phía Client\].*\.ovpn/)
+
+  const serviceErr = classifyVpnError('OpenVPN Interactive Service từ chối: Access is denied')
+  assert.equal(serviceErr.code, 400)
+  assert.match(serviceErr.formatted, /^\[400 · Lỗi phía Client\].*OpenVPNServiceInteractive/)
+
+  const invalidTotp = classifyVpnError('Invalid Base32 character: !')
+  assert.equal(invalidTotp.code, 400)
+  assert.match(invalidTotp.formatted, /^\[400 · Lỗi phía Client\].*TOTP/)
+
+  const challengeErr = classifyVpnError('>PASSWORD:Verification Failed,CRV1:R,E:123:user:Enter OTP')
+  assert.equal(challengeErr.code, 400)
+  assert.match(challengeErr.formatted, /^\[400 · Lỗi phía Client\].*challenge/)
+  assert.equal(challengeErr.formatted.includes('CRV1'), false)
+
+  const dnsErr = classifyVpnError('RESOLVE: Cannot resolve host address: vpn.example.com:1194 (No such host is known.)')
+  assert.equal(dnsErr.code, 500)
+  assert.match(dnsErr.formatted, /^\[500 · Lỗi phía Server\].*DNS/)
+
+  const timeoutErr = classifyVpnError('TLS Error: TLS key negotiation failed to occur within 60 seconds')
+  assert.equal(timeoutErr.code, 500)
+  assert.match(timeoutErr.formatted, /^\[500 · Lỗi phía Server\].*TLS/)
+
+  const unreachableErr = classifyVpnError('TCP: connect to [AF_INET]10.0.0.1:443 failed: Connection refused')
+  assert.equal(unreachableErr.code, 500)
+  assert.match(unreachableErr.formatted, /^\[500 · Lỗi phía Server\]/)
+
+  const serverDrop = classifyVpnError('Connection reset, restarting [-1]')
+  assert.equal(serverDrop.code, 500)
+  assert.match(serverDrop.formatted, /^\[500 · Lỗi phía Server\].*Mất kết nối/)
+
+  const unknownClient = classifyVpnError(Object.assign(new Error('unexpected local error'), { code: 'invalid_params' }), { defaultCode: 400 })
+  assert.equal(unknownClient.code, 400)
+  assert.match(unknownClient.formatted, /^\[400 · Lỗi phía Client\]/)
+
+  const unknownServer = classifyVpnError('mysterious undocumented failure password=TOP_SECRET_VALUE', {
+    defaultCode: 500,
+    secrets: ['TOP_SECRET_VALUE']
+  })
+  assert.equal(unknownServer.code, 500)
+  assert.match(unknownServer.formatted, /^\[500 · Lỗi phía Server\]/)
+  assert.equal(unknownServer.formatted.includes('TOP_SECRET_VALUE'), false)
+  assert.equal(unknownServer.formatted.includes('mysterious undocumented'), false)
+})
+
+test('parses otpauth URI TOTP params automatically and defaults Base32 to SHA-1/6/30 without advanced UI', async () => {
+  const capturedCallbacks: OpenVpnSessionCallbacks[] = []
+  const worker = await mountWorker(
+    {
+      default: createWorker({
+        now: () => 59_000,
+        detectBinary: () => ({ path: 'synthetic', kind: 'openvpn-community' }),
+        startSession: async (_bin, _ovpn, callbacks) => {
+          capturedCallbacks.push(callbacks)
+          return { disconnect: () => undefined }
+        }
+      })
+    },
+    { host: mockHost() }
+  )
+  try {
+    const uriSaved = await worker.request('vpn.saveProfile', {
+      name: 'URI Profile',
+      ovpnPath: 'C:\\vpn\\v3.ovpn',
+      username: 'user1',
+      password: 'PW',
+      totpSecret: `otpauth://totp/Corp:user1?secret=${RFC_SECRET}&algorithm=SHA256&digits=8&period=60`
+    })
+    assert.equal(uriSaved.profiles[0].totpAlgorithm, 'sha256')
+    assert.equal(uriSaved.profiles[0].totpDigits, 8)
+    assert.equal(uriSaved.profiles[0].totpPeriod, 60)
+
+    const b32Saved = await worker.request('vpn.saveProfile', {
+      name: 'Base32 Profile',
+      ovpnPath: 'C:\\vpn\\v3.ovpn',
+      username: 'user2',
+      password: 'PW',
+      totpSecret: RFC_SECRET
+    })
+    const b32 = b32Saved.profiles.find((p) => p.name === 'Base32 Profile')!
+    assert.equal(b32.totpAlgorithm, 'sha1')
+    assert.equal(b32.totpDigits, 6)
+    assert.equal(b32.totpPeriod, 30)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('surfaces classified sanitized 400/500 errors in worker snapshot on failures', async () => {
+  let mode: 'missing_ovpn' | 'dns' | 'unknown_secret' = 'missing_ovpn'
+  const callbacks: OpenVpnSessionCallbacks[] = []
+  const worker = await mountWorker(
+    {
+      default: createWorker({
+        now: () => 59_000,
+        detectBinary: () => ({ path: 'synthetic', kind: 'openvpn-community' }),
+        startSession: async (_bin, _ovpn, cb) => {
+          if (mode === 'missing_ovpn') {
+            throw new Error('Không tìm thấy file cấu hình .ovpn: C:\\vpn\\gone.ovpn')
+          }
+          callbacks.push(cb)
+          return { disconnect: () => undefined }
+        }
+      })
+    },
+    { host: mockHost() }
+  )
+  try {
+    const saved = await worker.request('vpn.saveProfile', {
+      name: 'Err Profile',
+      ovpnPath: 'C:\\vpn\\gone.ovpn',
+      username: 'demo',
+      password: 'SUPER_SECRET_PASS',
+      totpSecret: RFC_SECRET,
+      autoReconnect: false
+    })
+    const id = saved.profiles[0].id
+
+    const s1 = await worker.request('vpn.connect', { id })
+    assert.equal(s1.state, 'error')
+    assert.match(s1.lastError ?? '', /^\[400 · Lỗi phía Client\].*\.ovpn/)
+
+    mode = 'dns'
+    await worker.request('vpn.connect', { id })
+    callbacks.at(-1)!.onClosed('RESOLVE: Cannot resolve host address: vpn.corp.local:1194', false)
+    const s2 = await worker.request('vpn.getSnapshot')
+    assert.equal(s2.state, 'error')
+    assert.match(s2.lastError ?? '', /^\[500 · Lỗi phía Server\].*DNS/)
+
+    mode = 'unknown_secret'
+    await worker.request('vpn.connect', { id })
+    callbacks.at(-1)!.onClosed(`Unexpected failure SUPER_SECRET_PASS ${RFC_SECRET}`, false)
+    const s3 = await worker.request('vpn.getSnapshot')
+    assert.equal(s3.state, 'error')
+    assert.match(s3.lastError ?? '', /^\[500 · Lỗi phía Server\]/)
+    assert.equal(s3.lastError?.includes('SUPER_SECRET_PASS'), false)
+    assert.equal(s3.lastError?.includes(RFC_SECRET), false)
+  } finally {
+    await worker.deactivate()
+  }
 })

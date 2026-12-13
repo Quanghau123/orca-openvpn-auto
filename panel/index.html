@@ -6,9 +6,8 @@
 <title>VPN Auto</title><link rel="stylesheet" href="panel.css">
 </head>
 <body><main>
-<header class="card"><div class="row"><h1>VPN Auto</h1><span id="status" role="status">Đang tải…</span><button id="disconnect" data-action hidden>Ngắt / Hủy chờ</button></div><p id="connection" class="muted"></p><p id="last-error" role="status" class="error"></p></header>
+<header class="card"><div class="row"><h1>VPN Auto</h1><span id="status" role="status">Đang tải…</span><button id="disconnect" data-action hidden>Ngắt / Hủy chờ</button></div><p id="connection" class="muted"></p><p id="last-error" role="alert" class="error status-error" hidden></p><p id="error" role="alert" class="error status-error" hidden></p></header>
 <section id="binary" class="card" hidden><h2>Chưa thấy OpenVPN CLI</h2><pre id="install"></pre><button id="redetect" data-action>Kiểm tra lại</button></section>
-<p id="error" role="alert" class="error"></p>
 <section class="row"><button id="new-profile" data-action>Thêm profile</button></section>
 <section id="form-card" class="card" hidden><h2 id="form-title">Thêm profile VPN mới</h2><p class="muted">Secret được lưu trong kho mã hóa của Orca. Để trống khi sửa để giữ secret đã lưu.</p>
 <form id="profile-form" autocomplete="off">
@@ -25,7 +24,6 @@
 <section id="totp-section"><label>TOTP Secret<input id="totp-secret" type="password" autocomplete="new-password"></label><p class="muted">Khóa Base32 hoặc otpauth://, không phải mã OTP 6–8 số.</p>
 <div class="row"><button id="qr-clipboard" type="button" data-action>Đọc QR từ clipboard</button><button id="pick-image" type="button" data-action>Chọn ảnh QR…</button></div>
 <label>Đường dẫn ảnh QR<input id="qr-path"></label><button id="qr-import" type="button" data-action>Đọc ảnh QR</button><p id="qr-note" role="status"></p>
-<details><summary>Cấu hình TOTP nâng cao</summary><label>Thuật toán Hash<select id="algorithm"><option value="sha1">SHA-1</option><option value="sha256">SHA-256</option><option value="sha512">SHA-512</option></select></label><label>Số chữ số<input id="digits" type="number" min="6" max="8" value="6" required></label><label>Chu kỳ giây<input id="period" type="number" min="10" max="120" value="30" required></label></details>
 <button id="test-totp" type="button" data-action>Thử sinh mã OTP</button></section></section>
 <label class="check"><input id="show-secrets" type="checkbox">Hiện mật khẩu &amp; khóa mới nhập</label>
 </fieldset>
@@ -36,5 +34,4 @@
 <section id="picker-pending" class="card" hidden><p>Hộp chọn file đang mở. Kiểm tra cửa sổ Windows nếu chưa thấy.</p><button id="cancel-picker">Hủy chọn file</button></section><p id="picker-error" role="alert" class="error"></p>
 <section id="otp-preview-card" class="card" hidden><span id="otp-preview" aria-live="polite"></span><button id="hide-otp" type="button">Ẩn OTP</button></section>
 <section aria-label="Profiles" id="profiles"></section>
-<details><summary>Nhật ký (<span id="log-count">0</span>)</summary><section id="logs" aria-label="Nhật ký"></section></details>
 </main><script type="module" src="html-panel.js"></script></body></html>

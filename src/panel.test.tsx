@@ -160,3 +160,26 @@ test('native cancel is quiet and an unexpected request error never exposes raw c
   assert.equal(JSON.stringify(view.tree()).includes('PRIVATE_SYNTHETIC'), false)
   await view.unmount()
 })
+
+test('hides advanced TOTP and Logs UI and renders classified errors inside status header', async () => {
+  const errMsg = '[400 · Lỗi phía Client] Xác thực thất bại (AUTH_FAILED): sai tên đăng nhập, mật khẩu hoặc mã OTP/TOTP.'
+  const host = mockHost({
+    requests: {
+      'vpn.getSnapshot': () =>
+        baseSnapshot({
+          state: 'error',
+          activeProfileName: 'VPN Alta',
+          lastError: errMsg,
+          logs: [{ at: 1, level: 'error', message: errMsg }]
+        })
+    }
+  })
+  const view = await mount(panel, { host })
+  const treeText = JSON.stringify(view.tree())
+  assert.equal(treeText.includes('Nhật ký'), false)
+  assert.notEqual(view.find({ text: /\[400 · Lỗi phía Client\].*AUTH_FAILED/ }), null)
+  await view.press({ text: 'Thêm profile' })
+  assert.equal(JSON.stringify(view.tree()).includes('Cấu hình TOTP nâng cao'), false)
+  assert.equal(view.find({ label: 'Thuật toán Hash' }), null)
+  await view.unmount()
+})
